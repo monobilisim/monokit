@@ -14,7 +14,6 @@ import (
 
 	"github.com/monobilisim/monokit/common"
 	db "github.com/monobilisim/monokit/common/db"
-	versionCheck "github.com/monobilisim/monokit/common/versionCheck"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -62,8 +61,7 @@ var DbHealthConfig db.DbHealth
 var patroniApiUrl string
 var healthData *PostgreSQLHealthData
 
-// getPostgresVersionInfo gets PostgreSQL version information
-// and determines update status
+// getPostgresVersionInfo gets the PostgreSQL version for display
 func getPostgresVersionInfo() (string, bool, string) {
 	var version string
 
@@ -91,22 +89,8 @@ func getPostgresVersionInfo() (string, bool, string) {
 		}
 	}
 
-	oldVersion := versionCheck.GatherVersion("postgres")
-
-	if oldVersion != "" && oldVersion == version {
-		return version, false, "PostgreSQL has not been updated"
-	}
-
-	if oldVersion != "" && oldVersion != version {
-		versionCheck.CreateNews("PostgreSQL", oldVersion, version, false)
-
-		versionCheck.StoreVersion("postgres", version)
-
-		return version, true, fmt.Sprintf("Updated from %s to %s", oldVersion, version)
-	}
-
-	versionCheck.StoreVersion("postgres", version)
-
+	// Version tracking and news are done by versionCheck as root. Storing it
+	// here went to the postgres user's healthdb, which versionCheck never reads.
 	return version, false, "Up-to-date"
 }
 
