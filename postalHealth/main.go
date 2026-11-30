@@ -477,7 +477,7 @@ func GetStaleLocks() StaleLockStatus {
 			msg := fmt.Sprintf("Released %d queued message locks older than %d minutes with no delivery attempt; Postal will send them: %s",
 				status.Unlocked, status.ThresholdMinutes, strings.Join(unlocked, ", "))
 			log.Info().Int("count", status.Unlocked).Msg(msg)
-			common.Alarm("[postalHealth - "+common.Config.Identifier+"] [:information_source:] "+msg, "", "", false)
+			common.Alarm("[postalHealth - "+common.Config.Identifier+"] [:info:] "+msg, "", "", false)
 		}
 	}
 
