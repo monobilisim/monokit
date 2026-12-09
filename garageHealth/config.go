@@ -33,7 +33,7 @@ func defaultGarageConfig() GarageConfig {
 				HealthCritMs:                2000,
 				LMDBFreelistWarnMB:          5,
 				LMDBFreelistCritMB:          15,
-				LMDBMapWarnPct:              80,
+				LMDBMapWarnPct:              85,
 				LMDBMapCritPct:              90,
 				MetadataDiskWarnPct:         80,
 				MetadataDiskCritPct:         90,

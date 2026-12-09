@@ -299,8 +299,11 @@ func TestBackpressureOnHealthFailureAndHighLatency(t *testing.T) {
 		if _, ok := sink.findDown("garage_health"); !ok {
 			t.Fatal("expected garage_health alarm on 503")
 		}
-		if _, ok := sink.findDown("garage_rpc_conn"); !ok {
-			t.Fatal("expected fast-tier garage_rpc_conn alarm during backpressure")
+		if _, ok := sink.findDown("garage_rpc_conn"); ok {
+			t.Fatal("retired garage_rpc_conn must not fire alarm")
+		}
+		if !data.RPCConn.Exceeded {
+			t.Fatal("fast-tier RPCConn.Exceeded should still be collected for UI during backpressure")
 		}
 		if _, ok := sink.issues["garage_bucket_existing"]; !ok {
 			t.Fatal("backpressure must not close existing Redmine issues")

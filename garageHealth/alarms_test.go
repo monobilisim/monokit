@@ -303,8 +303,11 @@ func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
 		t.Errorf("bucket alarm missing bucket name or Redmine link: %s", bktAlarm.message)
 	}
 
-	if _, ok := sink.findDown("garage_multipart_uploads"); !ok {
-		t.Fatal("expected garage_multipart_uploads alarm")
+	if _, ok := sink.findDown("garage_multipart_uploads"); ok {
+		t.Fatal("retired garage_multipart_uploads must not fire alarm")
+	}
+	if !data.Buckets[3].MultipartExceeded {
+		t.Fatal("unfinished multipart exceeded flag should still populate for UI")
 	}
 
 	sink2 := newFakeAlarmSink()
@@ -345,8 +348,17 @@ func TestFollowerClearsClusterAlarmsAndSkipsRedmine(t *testing.T) {
 
 	evaluateAlarms(data, cfg, sink)
 
-	if len(sink.cleared) != len(clusterAlarmKeys) {
-		t.Errorf("cleared %d cluster keys, want %d", len(sink.cleared), len(clusterAlarmKeys))
+	for _, key := range clusterAlarmKeys {
+		found := false
+		for _, cleared := range sink.cleared {
+			if cleared == key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("follower did not clear cluster alarm key %q, cleared=%v", key, sink.cleared)
+		}
 	}
 	if _, ok := sink.findDown("garage_cluster_health"); ok {
 		t.Fatal("follower must not fire cluster health alarm")
@@ -364,6 +376,7 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 	cfg.Alarm.Enabled = boolPtr(true)
 	sink := newFakeAlarmSink()
 	sink.counters["counter:block_corruption"] = 0
+	sink.counters["counter:block_errors_ref"] = 0
 
 	data := &GarageHealthData{
 		Service:   ServiceStatus{Name: "garage.service", Active: true},
@@ -396,20 +409,20 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 	if c, ok := sink.findDown("garage_disk_data_mnt-garage-disk1"); !ok || !c.noInterval {
 		t.Errorf("expected immediate (noInterval) disk EIO alarm, got %+v, ok=%v", c, ok)
 	}
-	if _, ok := sink.findDown("garage_block_errors_ref"); !ok {
-		t.Error("expected referenced block error alarm")
+	if c, ok := sink.findDown("garage_block_errors_ref"); !ok || !c.noInterval {
+		t.Errorf("expected immediate referenced block error delta alarm, got %+v, ok=%v", c, ok)
 	}
 	if _, ok := sink.findDown("garage_block_errors_unref"); ok {
-		t.Error("unreferenced count 9 < 100 should not fire warning alarm")
+		t.Error("retired garage_block_errors_unref must not fire alarm")
 	}
 	if c, ok := sink.findDown("garage_block_corruption"); !ok || !c.noInterval {
 		t.Errorf("expected immediate block corruption alarm, got %+v, ok=%v", c, ok)
 	}
-	if _, ok := sink.findDown("garage_rpc_conn"); !ok {
-		t.Error("expected RPC connection warning alarm")
+	if _, ok := sink.findDown("garage_rpc_conn"); ok {
+		t.Error("retired garage_rpc_conn must not fire alarm")
 	}
-	if _, ok := sink.findDown("garage_health"); !ok {
-		t.Error("expected /health latency warning alarm")
+	if _, ok := sink.findDown("garage_health"); ok {
+		t.Error("500-1999ms /health warning must not fire alarm")
 	}
 }
 
@@ -653,24 +666,24 @@ func TestSharedPathMetadataAndDataDiskKeys(t *testing.T) {
 		Service:   ServiceStatus{Name: "garage.service", Active: true},
 		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
 		Disks: []DiskStatus{
-			{Role: "metadata", Path: "/var/lib/garage", Accessible: true, UsedPct: 82.0, TotalBytes: 1000, UsedBytes: 820, AvailBytes: 180},
-			{Role: "data", Path: "/var/lib/garage", Accessible: true, UsedPct: 82.0, TotalBytes: 1000, UsedBytes: 820, AvailBytes: 180},
+			{Role: "metadata", Path: "/var/lib/garage", Accessible: false, Status: "critical", Error: "input/output error"},
+			{Role: "data", Path: "/var/lib/garage", Accessible: true, Status: "critical", UsedPct: 98.0, TotalBytes: 1000, UsedBytes: 980, AvailBytes: 20},
 		},
 	}
 
 	evaluateAlarms(data, cfg, sink)
 
-	if _, ok := sink.findDown("garage_disk_metadata_var-lib-garage"); !ok {
-		t.Fatal("metadata disk at 82% (>=80%) should alarm under metadata-scoped key")
+	if c, ok := sink.findDown("garage_disk_metadata_var-lib-garage"); !ok || !c.noInterval {
+		t.Fatalf("inaccessible metadata disk must fire immediate alarm, got %+v, ok=%v", c, ok)
 	}
 	if _, ok := sink.findDown("garage_disk_data_var-lib-garage"); ok {
-		t.Fatal("data disk at 82% (<85%) should not alarm")
+		t.Fatal("accessible disk fullness (98%) must not fire alarm in garageHealth")
 	}
 	if _, ok := sink.findUp("garage_disk_data_var-lib-garage"); !ok {
-		t.Fatal("data disk at 82% should emit up under data-scoped key")
+		t.Fatal("accessible data disk should emit up under data-scoped key")
 	}
-	if !sink.state["disk:metadata:/var/lib/garage"] || sink.state["disk:data:/var/lib/garage"] {
-		t.Errorf("unexpected hysteresis state keys: %+v", sink.state)
+	if data.Disks[1].Status != "critical" {
+		t.Errorf("UI disk status should stay preserved, got %q", data.Disks[1].Status)
 	}
 }
 
@@ -768,7 +781,7 @@ func TestBlockCorruptionCounterDelta(t *testing.T) {
 	}
 }
 
-func TestScrubPersistentErrorsDeltaAndWorkerConsecutiveThreshold(t *testing.T) {
+func TestScrubPersistentErrorsDelta(t *testing.T) {
 	cfg := defaultGarageConfig()
 	cfg.Alarm.Enabled = boolPtr(true)
 	sink := newFakeAlarmSink()
@@ -797,86 +810,244 @@ func TestScrubPersistentErrorsDeltaAndWorkerConsecutiveThreshold(t *testing.T) {
 		return data
 	}
 
-	d1 := run(647, 1)
+	d1 := run(647, 10)
 	if !d1.IsHealthy {
-		t.Fatal("baseline scrub=647 and consecutive=1 (<5) must stay healthy")
+		t.Fatal("baseline scrub=647 and retired worker consecutive errors must stay healthy")
 	}
 	if _, ok := sink.findDown("garage_workers"); ok {
-		t.Fatal("consecutive=1 must not alarm garage_workers")
+		t.Fatal("retired garage_workers must not fire alarm")
 	}
 	if _, ok := sink.findDown("garage_scrub_errors"); ok {
 		t.Fatal("baseline scrub=647 must not alarm garage_scrub_errors")
 	}
 
-	d2 := run(647, 4)
-	if !d2.IsHealthy {
-		t.Fatal("unchanged scrub=647 and consecutive=4 (<5) must stay healthy")
-	}
-
-	d3 := run(650, 0)
-	if d3.IsHealthy {
+	d2 := run(650, 0)
+	if d2.IsHealthy {
 		t.Fatal("scrub persistentErrors increase (647 -> 650) must alert")
 	}
 	c, ok := sink.findDown("garage_scrub_errors")
 	if !ok || !c.noInterval || !strings.Contains(c.message, "scrub persistentErrors increased by +3 (647 -> 650)") {
 		t.Fatalf("expected immediate garage_scrub_errors alarm, got %+v, ok=%v", c, ok)
 	}
-	if _, ok := sink.findDown("garage_workers"); ok {
-		t.Fatal("scrub delta must not fire garage_workers")
-	}
 
-	d4 := run(650, 0)
-	if !d4.IsHealthy {
+	d3 := run(650, 0)
+	if !d3.IsHealthy {
 		t.Fatal("unchanged scrub=650 should recover")
 	}
 	if _, ok := sink.findUp("garage_scrub_errors"); !ok {
 		t.Fatal("expected garage_scrub_errors recovery")
 	}
-
-	d5 := run(650, 5)
-	if d5.IsHealthy {
-		t.Fatal("consecutiveErrors=5 (>=5) must alert")
-	}
-	if c, ok := sink.findDown("garage_workers"); !ok || c.noInterval || !strings.Contains(c.message, "consecutive=5") {
-		t.Fatalf("expected interval-gated garage_workers consecutive=5 alarm, got %+v, ok=%v", c, ok)
-	}
 }
 
-func TestResyncQueueWarnZeroDisablesAlarm(t *testing.T) {
+func TestServiceDownSuppressesHealthAndThresholds(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+
+	t.Run("service inactive suppresses garage_health", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		data := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: false},
+			HealthAPI: HealthAPIStatus{Reachable: false, Status: "critical", Error: "connection refused"},
+		}
+		evaluateAlarms(data, cfg, sink)
+		if _, ok := sink.findDown("garage_service"); !ok {
+			t.Fatal("expected garage_service down alarm")
+		}
+		if _, ok := sink.findDown("garage_health"); ok {
+			t.Fatal("garage_health must be suppressed while service is inactive")
+		}
+		clearedHealth := false
+		for _, k := range sink.cleared {
+			if k == "garage_health" {
+				clearedHealth = true
+				break
+			}
+		}
+		if !clearedHealth {
+			t.Fatalf("expected ClearAlarmState(garage_health), cleared=%v", sink.cleared)
+		}
+	})
+
+	t.Run("health latency warning vs critical", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		warnData := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, LatencyMs: 1200, Status: "warning"},
+		}
+		evaluateAlarms(warnData, cfg, sink)
+		if _, ok := sink.findDown("garage_health"); ok {
+			t.Fatal("500-1999ms warning must not fire garage_health alarm")
+		}
+		if _, ok := sink.findUp("garage_health"); !ok {
+			t.Fatal("warning latency should emit garage_health up")
+		}
+
+		sink.downs = nil
+		critData := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, LatencyMs: 2500, Status: "critical"},
+		}
+		evaluateAlarms(critData, cfg, sink)
+		if _, ok := sink.findDown("garage_health"); !ok {
+			t.Fatal(">=2000ms critical latency must fire garage_health alarm")
+		}
+	})
+
+	t.Run("LMDB freelist 5-14.9 MiB UI-only and >=15 MiB alarm with 1 MiB hysteresis", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		mid := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			LMDB:      &LMDBStats{FreelistBytes: 10 * bytesPerMiB, FreelistPages: 2560, MapSizeBytes: 1000, MapUsedBytes: 100, MapUsagePct: 10},
+		}
+		evaluateAlarms(mid, cfg, sink)
+		if mid.LMDB.Status != "warning" {
+			t.Errorf("10 MiB freelist should set UI Status=warning, got %q", mid.LMDB.Status)
+		}
+		if _, ok := sink.findDown("garage_lmdb_freelist"); ok {
+			t.Fatal("10 MiB freelist (<15 MiB) must not fire alarm")
+		}
+
+		high := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			LMDB:      &LMDBStats{FreelistBytes: 16 * bytesPerMiB, FreelistPages: 4096, MapSizeBytes: 1000, MapUsedBytes: 100, MapUsagePct: 10},
+		}
+		evaluateAlarms(high, cfg, sink)
+		if _, ok := sink.findDown("garage_lmdb_freelist"); !ok {
+			t.Fatal("16 MiB freelist (>=15 MiB) must fire alarm")
+		}
+
+		// 14.5 MiB stays alarmed within 1 MiB hysteresis band (15 - 1 = 14 MiB).
+		sink.downs = nil
+		band := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			LMDB:      &LMDBStats{FreelistBytes: uint64(14.5 * bytesPerMiB), FreelistPages: 3712, MapSizeBytes: 1000, MapUsedBytes: 100, MapUsagePct: 10},
+		}
+		evaluateAlarms(band, cfg, sink)
+		if _, ok := sink.findDown("garage_lmdb_freelist"); !ok {
+			t.Fatal("14.5 MiB freelist must stay alarmed inside 1 MiB hysteresis band")
+		}
+
+		sink.downs = nil
+		sink.ups = nil
+		low := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			LMDB:      &LMDBStats{FreelistBytes: 13 * bytesPerMiB, FreelistPages: 3328, MapSizeBytes: 1000, MapUsedBytes: 100, MapUsagePct: 10},
+		}
+		evaluateAlarms(low, cfg, sink)
+		if _, ok := sink.findUp("garage_lmdb_freelist"); !ok {
+			t.Fatal("13 MiB freelist (<14 MiB) should clear alarm")
+		}
+	})
+}
+
+func TestUnifiedClusterHealthAndRetiredAlarmCleanup(t *testing.T) {
 	cfg := defaultGarageConfig()
 	cfg.Alarm.Enabled = boolPtr(true)
 	sink := newFakeAlarmSink()
+	secsAgo := int64(45)
 
 	data := &GarageHealthData{
 		Service:   ServiceStatus{Name: "garage.service", Active: true},
 		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Cluster: &ClusterStatus{
+			Health: &ClusterHealthSummary{
+				Status:           "degraded",
+				StorageNodes:     4,
+				StorageNodesUp:   3,
+				Partitions:       256,
+				PartitionsQuorum: 256,
+				PartitionsAllOk:  192,
+			},
+			Nodes: []NodeSummary{
+				{ID: "n1", Hostname: "pve91.ist1", IsUp: true},
+				{ID: "n2", Hostname: "pve91.ank1", IsUp: false, LastSeenSecsAgo: &secsAgo},
+			},
+			VersionMismatch:  true,
+			Versions:         []string{"v2.5.0", "v2.6.0"},
+			LayoutVersion:    8,
+			StagedChanges:    1,
+			DrainingVersions: 1,
+		},
 		NodeStats: &NodeStatsSummary{ResyncQueueLen: 33000000},
 	}
+
 	evaluateAlarms(data, cfg, sink)
-	if !data.IsHealthy {
-		t.Fatal("resync_queue_warn=0 must not mark unhealthy")
+
+	chAlarm, ok := sink.findDown("garage_cluster_health")
+	if !ok {
+		t.Fatal("expected unified garage_cluster_health alarm")
 	}
-	if _, ok := sink.findDown("garage_resync_queue"); ok {
-		t.Fatal("resync_queue_warn=0 must not fire resync alarm")
-	}
-	clearedResync := false
-	for _, k := range sink.cleared {
-		if k == "garage_resync_queue" {
-			clearedResync = true
-			break
-		}
-	}
-	if !clearedResync {
-		t.Fatalf("resync_queue_warn=0 should clear stale garage_resync_queue state, cleared=%v", sink.cleared)
+	if !strings.Contains(chAlarm.message, "pve91.ank1 (last seen 45s ago)") || !strings.Contains(chAlarm.message, "storageNodesUp=3/4") {
+		t.Errorf("unified cluster alarm missing down node or health detail: %s", chAlarm.message)
 	}
 
-	cfg.Garage.Thresholds.ResyncQueueWarn = 100000
-	evaluateAlarms(data, cfg, sink)
-	if data.IsHealthy {
-		t.Fatal("positive resync_queue_warn must mark unhealthy when exceeded")
+	clearedSet := make(map[string]bool, len(sink.cleared))
+	for _, k := range sink.cleared {
+		clearedSet[k] = true
 	}
-	if _, ok := sink.findDown("garage_resync_queue"); !ok {
-		t.Fatal("positive resync_queue_warn must fire resync alarm")
+	for _, retired := range retiredAlarmKeys {
+		if !clearedSet[retired] {
+			t.Errorf("retired alarm key %q was not cleared", retired)
+		}
+		if _, fired := sink.findDown(retired); fired {
+			t.Errorf("retired alarm key %q must not fire", retired)
+		}
+	}
+}
+
+func TestBlockErrorsRefDelta(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+
+	run := func(ref int) *GarageHealthData {
+		sink.downs = nil
+		sink.ups = nil
+		data := &GarageHealthData{
+			Service:     ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			BlockErrors: &BlockErrorSummary{Total: ref + 5, Referenced: ref, Unreferenced: 5},
+		}
+		evaluateAlarms(data, cfg, sink)
+		return data
+	}
+
+	d1 := run(2)
+	if !d1.IsHealthy {
+		t.Fatal("initial baseline seeding (2) must not mark unhealthy")
+	}
+	if _, ok := sink.findDown("garage_block_errors_ref"); ok {
+		t.Fatal("initial baseline seeding must not alarm")
+	}
+
+	d2 := run(4)
+	if d2.IsHealthy {
+		t.Fatal("increase (2 -> 4) must alert")
+	}
+	c, ok := sink.findDown("garage_block_errors_ref")
+	if !ok || !c.noInterval || !strings.Contains(c.message, "+2 (prev=2, current=4)") {
+		t.Fatalf("unexpected delta alarm: %+v, ok=%v", c, ok)
+	}
+
+	d3 := run(1)
+	if !d3.IsHealthy {
+		t.Fatal("drop (4 -> 1) should lower baseline without alarming")
+	}
+	if sink.counters["counter:block_errors_ref"] != 1 {
+		t.Fatalf("baseline should drop to 1, got %v", sink.counters["counter:block_errors_ref"])
+	}
+
+	d4 := run(2)
+	if d4.IsHealthy {
+		t.Fatal("subsequent rise (1 -> 2) must alert again")
+	}
+	if _, ok := sink.findDown("garage_block_errors_ref"); !ok {
+		t.Fatal("expected alarm after drop and subsequent rise")
 	}
 }
 

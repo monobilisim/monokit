@@ -157,6 +157,9 @@ alarm:
 	if cfg.Garage.TimeoutSeconds != 15 {
 		t.Errorf("default TimeoutSeconds = %d, want 15", cfg.Garage.TimeoutSeconds)
 	}
+	if cfg.Garage.Thresholds.LMDBMapWarnPct != 85 {
+		t.Errorf("default LMDBMapWarnPct = %v, want 85", cfg.Garage.Thresholds.LMDBMapWarnPct)
+	}
 	if cfg.Garage.Thresholds.RPCConnWarn != 1000 || cfg.Garage.Thresholds.BlockErrorsUnrefWarn != 10000 || cfg.Garage.Thresholds.ResyncQueueWarn != 0 || cfg.Garage.Thresholds.WorkerConsecutiveErrorsWarn != 5 {
 		t.Errorf("unexpected prod threshold defaults: %+v", cfg.Garage.Thresholds)
 	}
