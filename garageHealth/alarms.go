@@ -57,6 +57,8 @@ type AlarmSink interface {
 	RedmineDisplayURL() string
 	GetState(key string) bool
 	SetState(key string, active bool)
+	GetCounter(key string) (float64, bool)
+	SetCounter(key string, val float64)
 }
 
 type defaultAlarmSink struct{}
@@ -112,6 +114,22 @@ func (defaultAlarmSink) SetState(key string, active bool) {
 	} else {
 		_ = healthdb.Delete(healthDBModule, key)
 	}
+}
+
+func (defaultAlarmSink) GetCounter(key string) (float64, bool) {
+	raw, _, _, found, err := healthdb.GetJSON(healthDBModule, key)
+	if err != nil || !found || raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func (defaultAlarmSink) SetCounter(key string, val float64) {
+	_ = healthdb.PutJSON(healthDBModule, key, strconv.FormatFloat(val, 'f', -1, 64), nil, time.Now())
 }
 
 func electLeader(role, selfNodeID string, nodes []NodeResp) (bool, bool, string) {
@@ -391,29 +409,58 @@ func evaluateMediumTierAlarms(
 	}
 
 	if data.Metrics != nil && data.Metrics.Available {
-		if data.Metrics.BlockCorruptionCounter > 0 {
+		const corruptionCounterKey = "counter:block_corruption"
+		current := data.Metrics.BlockCorruptionCounter
+		prev, found := sink.GetCounter(corruptionCounterKey)
+		switch {
+		case !found:
+			// Cumulative counter across process uptime: seed baseline on first read to avoid historical noise.
+			sink.SetCounter(corruptionCounterKey, current)
+			localUp("garage_block_corruption", fmt.Sprintf("No new Garage block corruptions (counter=%.0f)", current), false)
+		case current > prev:
 			hasUnhealthy = true
-			localDown("garage_block_corruption", fmt.Sprintf("[CRITICAL] Garage detected block corruption (block_corruption_counter=%.0f)", data.Metrics.BlockCorruptionCounter), true)
-		} else {
-			localUp("garage_block_corruption", "Garage block corruption counter is 0", false)
+			sink.SetCounter(corruptionCounterKey, current)
+			localDown("garage_block_corruption", fmt.Sprintf("[CRITICAL] Garage block corruption counter increased by %.0f (prev=%.0f, current=%.0f)", current-prev, prev, current), true)
+		case current < prev:
+			sink.SetCounter(corruptionCounterKey, current)
+			if current > 0 {
+				hasUnhealthy = true
+				localDown("garage_block_corruption", fmt.Sprintf("[CRITICAL] Garage block corruption counter increased by %.0f (prev=0, current=%.0f)", current, current), true)
+			} else {
+				localUp("garage_block_corruption", "No new Garage block corruptions (counter=0)", false)
+			}
+		default:
+			localUp("garage_block_corruption", fmt.Sprintf("No new Garage block corruptions (counter=%.0f)", current), false)
 		}
 	}
 
 	if data.Workers != nil && data.Workers.Error == "" {
 		var workerProblems []string
-		for _, ew := range data.Workers.ErrorWorkers {
-			workerProblems = append(workerProblems, fmt.Sprintf("%s (consecutive=%d, persistent=%d)", ew.Name, ew.ConsecutiveErrors, ew.PersistentErrors))
+		consecWarn := cfg.Garage.Thresholds.WorkerConsecutiveErrorsWarn
+		if consecWarn <= 0 {
+			consecWarn = 5
 		}
-		if data.Workers.Scrub != nil && data.Workers.Scrub.PersistentErrors > 0 {
-			foundScrub := false
-			for _, ew := range data.Workers.ErrorWorkers {
-				if strings.Contains(strings.ToLower(ew.Name), "scrub") {
-					foundScrub = true
-					break
-				}
+		for _, ew := range data.Workers.ErrorWorkers {
+			if ew.ConsecutiveErrors >= consecWarn {
+				workerProblems = append(workerProblems, fmt.Sprintf("%s (consecutive=%d)", ew.Name, ew.ConsecutiveErrors))
 			}
-			if !foundScrub {
-				workerProblems = append(workerProblems, fmt.Sprintf("scrub worker persistentErrors=%d", data.Workers.Scrub.PersistentErrors))
+		}
+		if data.Workers.Scrub != nil {
+			const scrubCounterKey = "counter:scrub_persistent_errors"
+			current := data.Workers.Scrub.PersistentErrors
+			prevFloat, found := sink.GetCounter(scrubCounterKey)
+			prev := int64(prevFloat)
+			switch {
+			case !found:
+				sink.SetCounter(scrubCounterKey, float64(current))
+			case current > prev:
+				sink.SetCounter(scrubCounterKey, float64(current))
+				workerProblems = append(workerProblems, fmt.Sprintf("scrub persistentErrors increased by +%d (%d -> %d)", current-prev, prev, current))
+			case current < prev:
+				sink.SetCounter(scrubCounterKey, float64(current))
+				if current > 0 {
+					workerProblems = append(workerProblems, fmt.Sprintf("scrub persistentErrors increased by +%d (0 -> %d)", current, current))
+				}
 			}
 		}
 		if len(workerProblems) > 0 {

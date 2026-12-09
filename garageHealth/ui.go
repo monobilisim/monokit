@@ -131,7 +131,11 @@ func (g *GarageHealthData) RenderCompact() string {
 			sb.WriteString(common.SimpleStatusListItem("Partitions", fmt.Sprintf("quorum %d/%d, allOk %d/%d", ch.PartitionsQuorum, ch.Partitions, ch.PartitionsAllOk, ch.Partitions), ch.PartitionsQuorum == ch.Partitions && ch.PartitionsAllOk == ch.Partitions))
 			sb.WriteString("\n")
 			layoutOK := g.Cluster.StagedChanges == 0 && (g.Cluster.MinAck == 0 || g.Cluster.MinAck >= g.Cluster.LayoutVersion) && g.Cluster.DrainingVersions == 0
-			sb.WriteString(common.SimpleStatusListItem("Layout", fmt.Sprintf("v%d (minAck v%d, staged %d, draining %d)", g.Cluster.LayoutVersion, g.Cluster.MinAck, g.Cluster.StagedChanges, g.Cluster.DrainingVersions), layoutOK))
+			layoutVal := fmt.Sprintf("v%d (minAck v%d, staged %d, draining %d)", g.Cluster.LayoutVersion, g.Cluster.MinAck, g.Cluster.StagedChanges, g.Cluster.DrainingVersions)
+			if !g.IsLeader && g.Cluster.MinAck == 0 && g.Cluster.StagedChanges == 0 && g.Cluster.DrainingVersions == 0 {
+				layoutVal = fmt.Sprintf("v%d", g.Cluster.LayoutVersion)
+			}
+			sb.WriteString(common.SimpleStatusListItem("Layout", layoutVal, layoutOK))
 			sb.WriteString("\n")
 
 			for _, n := range g.Cluster.Nodes {

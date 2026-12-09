@@ -36,24 +36,25 @@ type GarageSection struct {
 }
 
 type ThresholdsSection struct {
-	HealthWarnMs              int     `mapstructure:"health_warn_ms" yaml:"health_warn_ms"`
-	HealthCritMs              int     `mapstructure:"health_crit_ms" yaml:"health_crit_ms"`
-	LMDBFreelistWarnMB        float64 `mapstructure:"lmdb_freelist_warn_mb" yaml:"lmdb_freelist_warn_mb"`
-	LMDBFreelistCritMB        float64 `mapstructure:"lmdb_freelist_crit_mb" yaml:"lmdb_freelist_crit_mb"`
-	LMDBMapWarnPct            float64 `mapstructure:"lmdb_map_warn_pct" yaml:"lmdb_map_warn_pct"`
-	LMDBMapCritPct            float64 `mapstructure:"lmdb_map_crit_pct" yaml:"lmdb_map_crit_pct"`
-	MetadataDiskWarnPct       float64 `mapstructure:"metadata_disk_warn_pct" yaml:"metadata_disk_warn_pct"`
-	MetadataDiskCritPct       float64 `mapstructure:"metadata_disk_crit_pct" yaml:"metadata_disk_crit_pct"`
-	DataDiskWarnPct           float64 `mapstructure:"data_disk_warn_pct" yaml:"data_disk_warn_pct"`
-	DataDiskCritPct           float64 `mapstructure:"data_disk_crit_pct" yaml:"data_disk_crit_pct"`
-	BucketSizeWarnPct         float64 `mapstructure:"bucket_size_warn_pct" yaml:"bucket_size_warn_pct"`
-	BucketSizeCritPct         float64 `mapstructure:"bucket_size_crit_pct" yaml:"bucket_size_crit_pct"`
-	BucketObjectsWarnPct      float64 `mapstructure:"bucket_objects_warn_pct" yaml:"bucket_objects_warn_pct"`
-	BucketObjectsCritPct      float64 `mapstructure:"bucket_objects_crit_pct" yaml:"bucket_objects_crit_pct"`
-	UnfinishedMultipartWarnGB float64 `mapstructure:"unfinished_multipart_warn_gb" yaml:"unfinished_multipart_warn_gb"`
-	BlockErrorsUnrefWarn      int     `mapstructure:"block_errors_unreferenced_warn" yaml:"block_errors_unreferenced_warn"`
-	RPCConnWarn               int     `mapstructure:"rpc_conn_warn" yaml:"rpc_conn_warn"`
-	ResyncQueueWarn           int64   `mapstructure:"resync_queue_warn" yaml:"resync_queue_warn"`
+	HealthWarnMs                int     `mapstructure:"health_warn_ms" yaml:"health_warn_ms"`
+	HealthCritMs                int     `mapstructure:"health_crit_ms" yaml:"health_crit_ms"`
+	LMDBFreelistWarnMB          float64 `mapstructure:"lmdb_freelist_warn_mb" yaml:"lmdb_freelist_warn_mb"`
+	LMDBFreelistCritMB          float64 `mapstructure:"lmdb_freelist_crit_mb" yaml:"lmdb_freelist_crit_mb"`
+	LMDBMapWarnPct              float64 `mapstructure:"lmdb_map_warn_pct" yaml:"lmdb_map_warn_pct"`
+	LMDBMapCritPct              float64 `mapstructure:"lmdb_map_crit_pct" yaml:"lmdb_map_crit_pct"`
+	MetadataDiskWarnPct         float64 `mapstructure:"metadata_disk_warn_pct" yaml:"metadata_disk_warn_pct"`
+	MetadataDiskCritPct         float64 `mapstructure:"metadata_disk_crit_pct" yaml:"metadata_disk_crit_pct"`
+	DataDiskWarnPct             float64 `mapstructure:"data_disk_warn_pct" yaml:"data_disk_warn_pct"`
+	DataDiskCritPct             float64 `mapstructure:"data_disk_crit_pct" yaml:"data_disk_crit_pct"`
+	BucketSizeWarnPct           float64 `mapstructure:"bucket_size_warn_pct" yaml:"bucket_size_warn_pct"`
+	BucketSizeCritPct           float64 `mapstructure:"bucket_size_crit_pct" yaml:"bucket_size_crit_pct"`
+	BucketObjectsWarnPct        float64 `mapstructure:"bucket_objects_warn_pct" yaml:"bucket_objects_warn_pct"`
+	BucketObjectsCritPct        float64 `mapstructure:"bucket_objects_crit_pct" yaml:"bucket_objects_crit_pct"`
+	UnfinishedMultipartWarnGB   float64 `mapstructure:"unfinished_multipart_warn_gb" yaml:"unfinished_multipart_warn_gb"`
+	BlockErrorsUnrefWarn        int     `mapstructure:"block_errors_unreferenced_warn" yaml:"block_errors_unreferenced_warn"`
+	RPCConnWarn                 int     `mapstructure:"rpc_conn_warn" yaml:"rpc_conn_warn"`
+	ResyncQueueWarn             int64   `mapstructure:"resync_queue_warn" yaml:"resync_queue_warn"`
+	WorkerConsecutiveErrorsWarn int64   `mapstructure:"worker_consecutive_errors_warn" yaml:"worker_consecutive_errors_warn"`
 }
 
 type AlarmSection struct {

@@ -4,7 +4,7 @@ garage:
   admin_token: ""
   metrics_token: ""
   service_name: "garage.service"
-  timeout_seconds: 10
+  timeout_seconds: 15
   cluster_name: ""
   cluster_role: "auto"
   api_check_interval_minutes: 5
@@ -26,9 +26,10 @@ garage:
     bucket_objects_warn_pct: 80
     bucket_objects_crit_pct: 90
     unfinished_multipart_warn_gb: 10
-    block_errors_unreferenced_warn: 100
-    rpc_conn_warn: 64
-    resync_queue_warn: 100000
+    block_errors_unreferenced_warn: 10000
+    rpc_conn_warn: 1000
+    resync_queue_warn: 0
+    worker_consecutive_errors_warn: 5
 
   bucket_ignore: []
 

@@ -154,6 +154,12 @@ alarm:
 	if cfg.Garage.Thresholds.DataDiskCritPct != 95 {
 		t.Errorf("default DataDiskCritPct not preserved: %v", cfg.Garage.Thresholds.DataDiskCritPct)
 	}
+	if cfg.Garage.TimeoutSeconds != 15 {
+		t.Errorf("default TimeoutSeconds = %d, want 15", cfg.Garage.TimeoutSeconds)
+	}
+	if cfg.Garage.Thresholds.RPCConnWarn != 1000 || cfg.Garage.Thresholds.BlockErrorsUnrefWarn != 10000 || cfg.Garage.Thresholds.ResyncQueueWarn != 0 || cfg.Garage.Thresholds.WorkerConsecutiveErrorsWarn != 5 {
+		t.Errorf("unexpected prod threshold defaults: %+v", cfg.Garage.Thresholds)
+	}
 	if cfg.Alarm.Enabled == nil || *cfg.Alarm.Enabled {
 		t.Errorf("Alarm.Enabled should be false")
 	}

@@ -25,6 +25,7 @@ type fakeAlarmSink struct {
 	subjects  map[string]string
 	closed    map[string]string
 	state     map[string]bool
+	counters  map[string]float64
 	nextID    int
 	redmineOK bool
 }
@@ -35,6 +36,7 @@ func newFakeAlarmSink() *fakeAlarmSink {
 		subjects:  make(map[string]string),
 		closed:    make(map[string]string),
 		state:     make(map[string]bool),
+		counters:  make(map[string]float64),
 		nextID:    100,
 		redmineOK: true,
 	}
@@ -96,6 +98,15 @@ func (f *fakeAlarmSink) SetState(key string, active bool) {
 	} else {
 		delete(f.state, key)
 	}
+}
+
+func (f *fakeAlarmSink) GetCounter(key string) (float64, bool) {
+	v, ok := f.counters[key]
+	return v, ok
+}
+
+func (f *fakeAlarmSink) SetCounter(key string, val float64) {
+	f.counters[key] = val
 }
 
 func (f *fakeAlarmSink) findDown(service string) (alarmCall, bool) {
@@ -352,6 +363,7 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 	cfg := defaultGarageConfig()
 	cfg.Alarm.Enabled = boolPtr(true)
 	sink := newFakeAlarmSink()
+	sink.counters["counter:block_corruption"] = 0
 
 	data := &GarageHealthData{
 		Service:   ServiceStatus{Name: "garage.service", Active: true},
@@ -369,7 +381,7 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 		},
 		BlockErrors: &BlockErrorSummary{Total: 10, Referenced: 1, Unreferenced: 9},
 		Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: 1},
-		RPCConn:     RPCConnStatus{Port: 3901, Established: 120, WarnThreshold: 64, Exceeded: true},
+		RPCConn:     RPCConnStatus{Port: 3901, Established: 1200, WarnThreshold: 1000, Exceeded: true},
 		IsLeader:    false,
 	}
 
@@ -679,5 +691,213 @@ func TestRenderCLIHandlesNilAndObjectsQuota(t *testing.T) {
 	out := RenderGarageHealthCLI(data, "1.0.0")
 	if !strings.Contains(out, "850 / 1000 objs (85.0%)") {
 		t.Errorf("expected object quota percentage in CLI output:\n%s", out)
+	}
+}
+
+func TestBlockCorruptionCounterDelta(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+
+	run := func(val float64) *GarageHealthData {
+		sink.downs = nil
+		sink.ups = nil
+		data := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			Metrics:   &PrometheusMetrics{Available: true, BlockCorruptionCounter: val},
+		}
+		evaluateAlarms(data, cfg, sink)
+		return data
+	}
+
+	d1 := run(9)
+	if !d1.IsHealthy {
+		t.Fatal("initial baseline seeding (9) must not mark unhealthy")
+	}
+	if _, ok := sink.findDown("garage_block_corruption"); ok {
+		t.Fatal("initial baseline seeding must not fire alarm")
+	}
+	if _, ok := sink.findUp("garage_block_corruption"); !ok {
+		t.Fatal("initial baseline seeding should call localUp")
+	}
+
+	d2 := run(9)
+	if !d2.IsHealthy {
+		t.Fatal("unchanged counter must remain healthy")
+	}
+	if _, ok := sink.findDown("garage_block_corruption"); ok {
+		t.Fatal("unchanged counter must not fire alarm")
+	}
+
+	d3 := run(11)
+	if d3.IsHealthy {
+		t.Fatal("increasing counter must mark unhealthy")
+	}
+	c, ok := sink.findDown("garage_block_corruption")
+	if !ok || !c.noInterval || !strings.Contains(c.message, "increased by 2 (prev=9, current=11)") {
+		t.Fatalf("unexpected delta alarm: %+v, ok=%v", c, ok)
+	}
+
+	d4 := run(11)
+	if !d4.IsHealthy {
+		t.Fatal("steady counter after spike should recover")
+	}
+	if _, ok := sink.findUp("garage_block_corruption"); !ok {
+		t.Fatal("steady counter should emit localUp")
+	}
+
+	d5 := run(0)
+	if !d5.IsHealthy {
+		t.Fatal("restart reset to 0 should stay healthy")
+	}
+	if _, ok := sink.findUp("garage_block_corruption"); !ok {
+		t.Fatal("restart reset to 0 should emit localUp")
+	}
+	if sink.counters["counter:block_corruption"] != 0 {
+		t.Fatalf("baseline should reset to 0, got %v", sink.counters["counter:block_corruption"])
+	}
+
+	sink.counters["counter:block_corruption"] = 11
+	d6 := run(2)
+	if d6.IsHealthy {
+		t.Fatal("restart with non-zero counter (2) must alert")
+	}
+	if _, ok := sink.findDown("garage_block_corruption"); !ok {
+		t.Fatal("restart with non-zero counter must fire alarm")
+	}
+}
+
+func TestScrubPersistentErrorsDeltaAndWorkerConsecutiveThreshold(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+
+	run := func(scrubPersistent int64, workerConsec int64) *GarageHealthData {
+		sink.downs = nil
+		sink.ups = nil
+		var errWorkers []WorkerErrorInfo
+		if workerConsec > 0 {
+			errWorkers = append(errWorkers, WorkerErrorInfo{
+				Name:              "Table sync",
+				State:             "busy",
+				ConsecutiveErrors: workerConsec,
+			})
+		}
+		data := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			Workers: &WorkerSummary{
+				Total:        5,
+				ErrorWorkers: errWorkers,
+				Scrub:        &ScrubWorkerInfo{State: "idle", PersistentErrors: scrubPersistent},
+			},
+		}
+		evaluateAlarms(data, cfg, sink)
+		return data
+	}
+
+	d1 := run(647, 1)
+	if !d1.IsHealthy {
+		t.Fatal("baseline scrub=647 and consecutive=1 (<5) must stay healthy")
+	}
+	if _, ok := sink.findDown("garage_workers"); ok {
+		t.Fatal("baseline scrub=647 and consecutive=1 must not alarm")
+	}
+
+	d2 := run(647, 4)
+	if !d2.IsHealthy {
+		t.Fatal("unchanged scrub=647 and consecutive=4 (<5) must stay healthy")
+	}
+
+	d3 := run(650, 0)
+	if d3.IsHealthy {
+		t.Fatal("scrub persistentErrors increase (647 -> 650) must alert")
+	}
+	c, ok := sink.findDown("garage_workers")
+	if !ok || !strings.Contains(c.message, "scrub persistentErrors increased by +3 (647 -> 650)") {
+		t.Fatalf("unexpected scrub delta alarm: %+v, ok=%v", c, ok)
+	}
+
+	d4 := run(650, 0)
+	if !d4.IsHealthy {
+		t.Fatal("unchanged scrub=650 should recover")
+	}
+	if _, ok := sink.findUp("garage_workers"); !ok {
+		t.Fatal("expected garage_workers recovery")
+	}
+
+	d5 := run(650, 5)
+	if d5.IsHealthy {
+		t.Fatal("consecutiveErrors=5 (>=5) must alert")
+	}
+	if c, ok := sink.findDown("garage_workers"); !ok || !strings.Contains(c.message, "consecutive=5") {
+		t.Fatalf("expected consecutive=5 alarm, got %+v, ok=%v", c, ok)
+	}
+}
+
+func TestResyncQueueWarnZeroDisablesAlarm(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+
+	data := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		NodeStats: &NodeStatsSummary{ResyncQueueLen: 33000000},
+	}
+	evaluateAlarms(data, cfg, sink)
+	if !data.IsHealthy {
+		t.Fatal("resync_queue_warn=0 must not mark unhealthy")
+	}
+	if _, ok := sink.findDown("garage_resync_queue"); ok {
+		t.Fatal("resync_queue_warn=0 must not fire resync alarm")
+	}
+
+	cfg.Garage.Thresholds.ResyncQueueWarn = 100000
+	evaluateAlarms(data, cfg, sink)
+	if data.IsHealthy {
+		t.Fatal("positive resync_queue_warn must mark unhealthy when exceeded")
+	}
+	if _, ok := sink.findDown("garage_resync_queue"); !ok {
+		t.Fatal("positive resync_queue_warn must fire resync alarm")
+	}
+}
+
+func TestFollowerLayoutUIOmitsZeroHistory(t *testing.T) {
+	follower := &GarageHealthData{
+		Version:     "1.0.0",
+		LastChecked: "2026-12-09 15:00:00",
+		IsLeader:    false,
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Cluster: &ClusterStatus{
+			Health:        &ClusterHealthSummary{Status: "healthy", StorageNodes: 4, StorageNodesUp: 4, Partitions: 256, PartitionsQuorum: 256, PartitionsAllOk: 256},
+			LayoutVersion: 8,
+		},
+	}
+	out := RenderGarageHealthCLI(follower, "1.0.0")
+	if strings.Contains(out, "minAck v0") {
+		t.Errorf("follower layout line should not show minAck v0:\n%s", out)
+	}
+	if !strings.Contains(out, "v8") {
+		t.Errorf("follower layout line should show v8:\n%s", out)
+	}
+
+	leader := &GarageHealthData{
+		Version:     "1.0.0",
+		LastChecked: "2026-12-09 15:00:00",
+		IsLeader:    true,
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Cluster: &ClusterStatus{
+			Health:        &ClusterHealthSummary{Status: "healthy", StorageNodes: 4, StorageNodesUp: 4, Partitions: 256, PartitionsQuorum: 256, PartitionsAllOk: 256},
+			LayoutVersion: 8,
+			MinAck:        8,
+		},
+	}
+	leaderOut := RenderGarageHealthCLI(leader, "1.0.0")
+	if !strings.Contains(leaderOut, "v8 (minAck v8, staged 0, draining 0)") {
+		t.Errorf("leader layout line should show full layout details:\n%s", leaderOut)
 	}
 }

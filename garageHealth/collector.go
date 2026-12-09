@@ -327,7 +327,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 			if w.PersistentErrors != nil {
 				persistent = *w.PersistentErrors
 			}
-			if w.ConsecutiveErrors > 0 || persistent > 0 {
+			if w.ConsecutiveErrors > 0 {
 				ew := WorkerErrorInfo{
 					Name:              w.Name,
 					State:             w.State.Name,

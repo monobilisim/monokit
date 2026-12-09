@@ -23,30 +23,31 @@ func defaultGarageConfig() GarageConfig {
 	return GarageConfig{
 		Garage: GarageSection{
 			ServiceName:                "garage.service",
-			TimeoutSeconds:             10,
+			TimeoutSeconds:             15,
 			ClusterName:                "",
 			ClusterRole:                "auto",
 			APICheckIntervalMinutes:    intPtr(defaultAPICheckIntervalMinutes),
 			BucketCheckIntervalMinutes: intPtr(defaultBucketCheckIntervalMinutes),
 			Thresholds: ThresholdsSection{
-				HealthWarnMs:              500,
-				HealthCritMs:              2000,
-				LMDBFreelistWarnMB:        5,
-				LMDBFreelistCritMB:        15,
-				LMDBMapWarnPct:            80,
-				LMDBMapCritPct:            90,
-				MetadataDiskWarnPct:       80,
-				MetadataDiskCritPct:       90,
-				DataDiskWarnPct:           85,
-				DataDiskCritPct:           95,
-				BucketSizeWarnPct:         80,
-				BucketSizeCritPct:         90,
-				BucketObjectsWarnPct:      80,
-				BucketObjectsCritPct:      90,
-				UnfinishedMultipartWarnGB: 10,
-				BlockErrorsUnrefWarn:      100,
-				RPCConnWarn:               64,
-				ResyncQueueWarn:           100000,
+				HealthWarnMs:                500,
+				HealthCritMs:                2000,
+				LMDBFreelistWarnMB:          5,
+				LMDBFreelistCritMB:          15,
+				LMDBMapWarnPct:              80,
+				LMDBMapCritPct:              90,
+				MetadataDiskWarnPct:         80,
+				MetadataDiskCritPct:         90,
+				DataDiskWarnPct:             85,
+				DataDiskCritPct:             95,
+				BucketSizeWarnPct:           80,
+				BucketSizeCritPct:           90,
+				BucketObjectsWarnPct:        80,
+				BucketObjectsCritPct:        90,
+				UnfinishedMultipartWarnGB:   10,
+				BlockErrorsUnrefWarn:        10000,
+				RPCConnWarn:                 1000,
+				ResyncQueueWarn:             0,
+				WorkerConsecutiveErrorsWarn: 5,
 			},
 		},
 	}
@@ -165,8 +166,12 @@ func applyConfigDefaults(cfg *GarageConfig) {
 	if t.RPCConnWarn <= 0 {
 		t.RPCConnWarn = dt.RPCConnWarn
 	}
-	if t.ResyncQueueWarn <= 0 {
-		t.ResyncQueueWarn = dt.ResyncQueueWarn
+	// 0 disables resync_queue_warn (display-only); only clamp negative values.
+	if t.ResyncQueueWarn < 0 {
+		t.ResyncQueueWarn = 0
+	}
+	if t.WorkerConsecutiveErrorsWarn <= 0 {
+		t.WorkerConsecutiveErrorsWarn = dt.WorkerConsecutiveErrorsWarn
 	}
 }
 
