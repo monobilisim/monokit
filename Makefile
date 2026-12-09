@@ -1,4 +1,4 @@
-.PHONY: help all with-api clean clean-coverage clean-plugins docs install install-with-api test test-with-api build-plugins build-plugin-k8sHealth build-plugin-redisHealth install-deps .FORCE
+.PHONY: help all with-api clean clean-coverage clean-plugins docs install install-with-api test test-with-api build-plugins build-plugin-k8sHealth build-plugin-redisHealth build-plugin-wppconnectHealth build-plugin-pritunlHealth build-plugin-zimbraHealth build-plugin-garageHealth install-deps .FORCE
 
 # Colors for help target
 BLUE := \033[34m
@@ -155,7 +155,7 @@ gen-health-plugin-proto: .FORCE
 # --- Plugin Building ---
 PLUGINS_DIR=plugins
 
-build-plugins: gen-health-plugin-proto build-plugin-k8sHealth build-plugin-redisHealth build-plugin-wppconnectHealth build-plugin-zimbraHealth
+build-plugins: gen-health-plugin-proto build-plugin-k8sHealth build-plugin-redisHealth build-plugin-wppconnectHealth build-plugin-zimbraHealth build-plugin-garageHealth
 	@echo "$(GREEN)All plugins built.$(RESET)"
 
 build-plugin-k8sHealth: gen-health-plugin-proto .FORCE
@@ -202,3 +202,11 @@ build-plugin-zimbraHealth: gen-health-plugin-proto .FORCE
 	cd zimbraHealth && go build -tags=plugin -o ../$(PLUGINS_DIR)/zimbraHealth ./cmd/plugin/main.go
 
 	@echo "$(GREEN)zimbraHealth plugin built: $(PLUGINS_DIR)/zimbraHealth$(RESET)"
+
+build-plugin-garageHealth: gen-health-plugin-proto .FORCE
+	@echo "$(BLUE)Building garageHealth plugin for current platform...$(RESET)"
+	@mkdir -p $(PLUGINS_DIR)
+
+	cd garageHealth && go build -tags=plugin -o ../$(PLUGINS_DIR)/garageHealth ./cmd/plugin/main.go
+
+	@echo "$(GREEN)garageHealth plugin built: $(PLUGINS_DIR)/garageHealth$(RESET)"

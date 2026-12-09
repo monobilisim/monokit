@@ -245,6 +245,12 @@ These core tools will be available in every monokit installation.
     - Config: `/etc/mono/wppconnect.yaml`
     - Is a plugin, install it with `monokit plugin install wppconnectHealth`.
 
+- garageHealth
+    - Checks Garage S3 object store health: service status, `/health` latency, LMDB freelist and map usage, individual metadata/data disks, RPC connections, cluster quorum/nodes/layout, bucket quotas, block errors, workers, and optional `/metrics`.
+    - Sends alarm notifications and per-bucket Redmine issues on quota threshold breaches.
+    - Config: `/etc/mono/garage.yaml`
+    - Is a plugin, install it with `monokit plugin install garageHealth`.
+
 - ufw
     - Manages UFW rules by downloading and applying IP lists from URLs.
     - Supports both dynamic URL-based rules and static rules.

@@ -1,0 +1,38 @@
+garage:
+  config_path: ""
+  admin_url: ""
+  admin_token: ""
+  metrics_token: ""
+  service_name: "garage.service"
+  timeout_seconds: 10
+  cluster_name: ""
+  cluster_role: "auto"
+  api_check_interval_minutes: 5
+  bucket_check_interval_minutes: 15
+
+  thresholds:
+    health_warn_ms: 500
+    health_crit_ms: 2000
+    lmdb_freelist_warn_mb: 5
+    lmdb_freelist_crit_mb: 15
+    lmdb_map_warn_pct: 80
+    lmdb_map_crit_pct: 90
+    metadata_disk_warn_pct: 80
+    metadata_disk_crit_pct: 90
+    data_disk_warn_pct: 85
+    data_disk_crit_pct: 95
+    bucket_size_warn_pct: 80
+    bucket_size_crit_pct: 90
+    bucket_objects_warn_pct: 80
+    bucket_objects_crit_pct: 90
+    unfinished_multipart_warn_gb: 10
+    block_errors_unreferenced_warn: 100
+    rpc_conn_warn: 64
+    resync_queue_warn: 100000
+
+  bucket_ignore: []
+
+alarm:
+  enabled: true
+  interval: 3
+  up_interval: 0

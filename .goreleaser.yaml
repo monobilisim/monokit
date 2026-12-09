@@ -117,6 +117,22 @@ builds:
       - plugin
     dir: zimbraHealth
 
+  - id: garageHealth-plugin
+    main: ./cmd/plugin/main.go
+    binary: garageHealth
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -X github.com/monobilisim/monokit/common.MonokitVersion={{ .Version }}
+    env:
+      - CGO_ENABLED=0
+    tags:
+      - plugin
+    dir: garageHealth
+
 archives:
   # Main monokit binary for all platforms
   - id: default
@@ -181,6 +197,15 @@ archives:
     ids:
       - zimbraHealth-plugin
     name_template: "{{ .ProjectName }}_zimbraHealth_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+
+  # garageHealth plugin (Linux only)
+  - id: garageHealth
+    ids:
+      - garageHealth-plugin
+    name_template: "{{ .ProjectName }}_garageHealth_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - README.md
       - LICENSE

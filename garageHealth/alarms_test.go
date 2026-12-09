@@ -1,0 +1,459 @@
+//go:build linux
+
+package garageHealth
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type alarmCall struct {
+	identifier string
+	service    string
+	message    string
+	noInterval bool
+}
+
+type fakeAlarmSink struct {
+	downs     []alarmCall
+	ups       []alarmCall
+	cleared   []string
+	issues    map[string]string
+	subjects  map[string]string
+	closed    map[string]string
+	state     map[string]bool
+	nextID    int
+	redmineOK bool
+}
+
+func newFakeAlarmSink() *fakeAlarmSink {
+	return &fakeAlarmSink{
+		issues:    make(map[string]string),
+		subjects:  make(map[string]string),
+		closed:    make(map[string]string),
+		state:     make(map[string]bool),
+		nextID:    100,
+		redmineOK: true,
+	}
+}
+
+func (f *fakeAlarmSink) AlarmDown(identifier, service, message string, noInterval bool, _ float64) {
+	f.downs = append(f.downs, alarmCall{identifier: identifier, service: service, message: message, noInterval: noInterval})
+}
+
+func (f *fakeAlarmSink) AlarmUp(identifier, service, message string, noInterval bool, _ float64) {
+	f.ups = append(f.ups, alarmCall{identifier: identifier, service: service, message: message, noInterval: noInterval})
+}
+
+func (f *fakeAlarmSink) ClearAlarmState(service string) {
+	f.cleared = append(f.cleared, service)
+}
+
+func (f *fakeAlarmSink) IssueCheckDown(service, subject, _ string) {
+	if _, exists := f.issues[service]; !exists && f.redmineOK {
+		f.nextID++
+		f.issues[service] = fmt.Sprintf("%d", f.nextID)
+	}
+	f.subjects[service] = subject
+	delete(f.closed, service)
+}
+
+func (f *fakeAlarmSink) IssueCheckUp(service, message string) {
+	if _, exists := f.issues[service]; exists {
+		delete(f.issues, service)
+		f.closed[service] = message
+	}
+}
+
+func (f *fakeAlarmSink) IssueShow(service string) string {
+	return f.issues[service]
+}
+
+func (f *fakeAlarmSink) IssueTrackedServices(prefix string) []string {
+	var out []string
+	for k := range f.issues {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (f *fakeAlarmSink) RedmineDisplayURL() string {
+	return "https://destek.example.com"
+}
+
+func (f *fakeAlarmSink) GetState(key string) bool {
+	return f.state[key]
+}
+
+func (f *fakeAlarmSink) SetState(key string, active bool) {
+	if active {
+		f.state[key] = true
+	} else {
+		delete(f.state, key)
+	}
+}
+
+func (f *fakeAlarmSink) findDown(service string) (alarmCall, bool) {
+	for _, c := range f.downs {
+		if c.service == service {
+			return c, true
+		}
+	}
+	return alarmCall{}, false
+}
+
+func boolPtr(b bool) *bool    { return &b }
+func u64Ptr(v uint64) *uint64 { return &v }
+
+func TestElectLeader(t *testing.T) {
+	nodes := []NodeResp{
+		{ID: "ccc", IsUp: true},
+		{ID: "aaa", IsUp: false},
+		{ID: "bbb", IsUp: true},
+	}
+
+	isLeader, isStandalone, leader := electLeader("auto", "bbb", nodes)
+	if !isLeader || isStandalone || leader != "bbb" {
+		t.Fatalf("auto lowest up node: got (%v, %v, %q), want (true, false, bbb)", isLeader, isStandalone, leader)
+	}
+
+	isLeader, isStandalone, leader = electLeader("auto", "ccc", nodes)
+	if isLeader || isStandalone || leader != "bbb" {
+		t.Fatalf("auto follower: got (%v, %v, %q), want (false, false, bbb)", isLeader, isStandalone, leader)
+	}
+
+	isLeader, isStandalone, leader = electLeader("leader", "ccc", nodes)
+	if !isLeader || isStandalone || leader != "ccc" {
+		t.Fatalf("forced leader: got (%v, %v, %q), want (true, false, ccc)", isLeader, isStandalone, leader)
+	}
+
+	isLeader, isStandalone, leader = electLeader("local", "bbb", nodes)
+	if isLeader || isStandalone || leader != "" {
+		t.Fatalf("forced local: got (%v, %v, %q), want (false, false, empty)", isLeader, isStandalone, leader)
+	}
+
+	single := []NodeResp{{ID: "solo-node", IsUp: true}}
+	isLeader, isStandalone, leader = electLeader("auto", "solo-node", single)
+	if !isLeader || !isStandalone || leader != "solo-node" {
+		t.Fatalf("standalone auto: got (%v, %v, %q), want (true, true, solo-node)", isLeader, isStandalone, leader)
+	}
+}
+
+func TestStandaloneSingleNodeZeroConfig(t *testing.T) {
+	hits := make(map[string]int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits[r.URL.Path]++
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/GetNodeInfo":
+			w.Write([]byte(`{"success":{"solo-1":{"nodeId":"solo-1","garageVersion":"v2.6.0","dbEngine":"lmdb","hostname":"customer-s3-01"}},"error":{}}`))
+		case "/v2/GetClusterHealth":
+			w.Write([]byte(`{"status":"healthy","knownNodes":1,"connectedNodes":1,"storageNodes":1,"storageNodesUp":1,"partitions":256,"partitionsQuorum":256,"partitionsAllOk":256}`))
+		case "/v2/GetClusterStatus":
+			w.Write([]byte(`{"layoutVersion":3,"nodes":[{"id":"solo-1","hostname":"customer-s3-01","garageVersion":"v2.6.0","isUp":true,"draining":false}]}`))
+		case "/v2/GetClusterLayout":
+			w.Write([]byte(`{"version":3,"stagedRoleChanges":[]}`))
+		case "/v2/GetClusterLayoutHistory":
+			w.Write([]byte(`{"currentVersion":3,"minAck":3,"versions":[{"version":3,"status":"Current","storageNodes":1,"gatewayNodes":0}]}`))
+		case "/v2/ListBucketsInfo":
+			w.Write([]byte(`[{"id":"b1","globalAliases":["backups"],"objects":50,"bytes":920,"quotas":{"maxSize":1000}}]`))
+		case "/v2/ListBlockErrors":
+			w.Write([]byte(`{"success":{"solo-1":[]},"error":{}}`))
+		case "/v2/GetNodeStatistics":
+			w.Write([]byte(`{"success":{"solo-1":{"freeform":"","blockManagerStats":{"rcEntries":10,"resyncQueueLen":0,"resyncErrors":0},"tableStats":[]}},"error":{}}`))
+		case "/v2/ListWorkers":
+			w.Write([]byte(`{"success":{"solo-1":[{"id":1,"name":"Block scrub worker","state":"idle","errors":0,"consecutiveErrors":0,"persistentErrors":0}]},"error":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := defaultGarageConfig()
+	cfg.Garage.AdminURL = srv.URL
+	cfg.Garage.AdminToken = "tok"
+	cfg.Alarm.Enabled = boolPtr(true)
+
+	sink := newFakeAlarmSink()
+	deps := collectorDeps{
+		serviceActive: func(string) bool { return true },
+		diskProbe: func(string) (statfsResult, error) {
+			return statfsResult{TotalBytes: 1000, AvailBytes: 800, UsedBytes: 200}, nil
+		},
+		readLMDB: func(string) (*LMDBStats, error) {
+			return &LMDBStats{PageSize: 4096, FreelistPages: 5, FreelistBytes: 20480, MapSizeBytes: 1 << 30, MapUsedBytes: 1 << 20, MapUsagePct: 0.1, Status: "ok"}, nil
+		},
+		countRPC: func(port, warn int) RPCConnStatus {
+			return RPCConnStatus{Port: port, Established: 0, WarnThreshold: warn}
+		},
+		alarmSink: sink,
+		cache:     newMemCacheStore(),
+	}
+
+	data := collectGarageHealthDataWithDeps(cfg, "customer-s3-01", deps)
+	if !data.IsLeader || !data.IsStandalone {
+		t.Fatalf("expected IsLeader=true IsStandalone=true, got (%v, %v)", data.IsLeader, data.IsStandalone)
+	}
+	if hits["/v2/ListBucketsInfo"] != 1 || hits["/v2/GetClusterLayout"] != 1 || hits["/v2/GetClusterLayoutHistory"] != 1 {
+		t.Fatalf("standalone node should call buckets and layout endpoints, hits=%+v", hits)
+	}
+	if _, ok := sink.findDown("garage_rpc_conn"); ok {
+		t.Fatal("rpc_conn=0 on standalone must not fire alarm")
+	}
+	if _, ok := sink.findDown("garage_cluster_health"); ok {
+		t.Fatal("healthy 1-node cluster must not fire cluster_health alarm")
+	}
+
+	bktAlarm, ok := sink.findDown("garage_buckets")
+	if !ok {
+		t.Fatal("expected garage_buckets alarm for 92% full bucket")
+	}
+	// Empty identifier means AlarmCheckDownWithInterval uses the host's own Config.Identifier, not "garage-cluster".
+	if bktAlarm.identifier != "" {
+		t.Errorf("standalone alarm identifier = %q, want empty (host identifier)", bktAlarm.identifier)
+	}
+	if subj := sink.subjects["garage_bucket_backups"]; !strings.Contains(subj, "customer-s3-01") {
+		t.Errorf("standalone Redmine subject = %q, want host label customer-s3-01", subj)
+	}
+
+	// Verify explicit cluster_name override still takes precedence on standalone.
+	cfgOverride := cfg
+	cfgOverride.Garage.ClusterName = "custom-s3"
+	id, label := resolveClusterAlarmTarget(cfgOverride, data)
+	if id != "custom-s3" || label != "custom-s3" {
+		t.Errorf("standalone explicit cluster_name: got (%q, %q), want (custom-s3, custom-s3)", id, label)
+	}
+
+	// Verify multi-node with empty cluster_name defaults to "garage-cluster".
+	multiData := &GarageHealthData{Hostname: "pve91.ist1", IsStandalone: false}
+	id, label = resolveClusterAlarmTarget(cfg, multiData)
+	if id != "garage-cluster" || label != "garage-cluster" {
+		t.Errorf("multi-node empty cluster_name: got (%q, %q), want (garage-cluster, garage-cluster)", id, label)
+	}
+}
+
+func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	cfg.Garage.ClusterName = "mono-garage"
+	cfg.Garage.BucketIgnore = []string{"ignored-bkt"}
+
+	sink := newFakeAlarmSink()
+	sink.issues["garage_bucket_deleted-bkt"] = "55"
+	sink.issues["garage_bucket_recovered-bkt"] = "56"
+
+	data := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Buckets: []BucketSummary{
+			{Name: "hot-bkt", ID: "id1", Bytes: 950, MaxSize: u64Ptr(1000), SizePct: 95, Objects: 10},
+			{Name: "recovered-bkt", ID: "id2", Bytes: 500, MaxSize: u64Ptr(1000), SizePct: 50, Objects: 10},
+			{Name: "ignored-bkt", ID: "id3", Bytes: 990, MaxSize: u64Ptr(1000), SizePct: 99, Ignored: true},
+			{Name: "mpu-bkt", ID: "id4", Bytes: 100, MaxSize: u64Ptr(1000), SizePct: 10, UnfinishedMultipartUploads: 3, UnfinishedMultipartBytes: 12 * bytesPerGiB},
+		},
+	}
+
+	evaluateAlarms(data, cfg, sink)
+
+	if _, ok := sink.issues["garage_bucket_hot-bkt"]; !ok {
+		t.Fatal("expected Redmine issue opened for hot-bkt")
+	}
+	if _, ok := sink.issues["garage_bucket_ignored-bkt"]; ok {
+		t.Fatal("ignored bucket must not open a Redmine issue")
+	}
+	if _, ok := sink.closed["garage_bucket_deleted-bkt"]; !ok {
+		t.Fatal("deleted bucket Redmine issue should be closed")
+	}
+	if _, ok := sink.closed["garage_bucket_recovered-bkt"]; !ok {
+		t.Fatal("recovered bucket Redmine issue should be closed")
+	}
+
+	bktAlarm, ok := sink.findDown("garage_buckets")
+	if !ok {
+		t.Fatal("expected summary garage_buckets alarm")
+	}
+	if bktAlarm.identifier != "mono-garage" {
+		t.Errorf("cluster alarm identifier = %q, want mono-garage", bktAlarm.identifier)
+	}
+	if !strings.Contains(bktAlarm.message, "hot-bkt") || !strings.Contains(bktAlarm.message, "https://destek.example.com/issues/") {
+		t.Errorf("bucket alarm missing bucket name or Redmine link: %s", bktAlarm.message)
+	}
+
+	if _, ok := sink.findDown("garage_multipart_uploads"); !ok {
+		t.Fatal("expected garage_multipart_uploads alarm")
+	}
+
+	// Empty bucket list must NOT close active Redmine issues.
+	sink2 := newFakeAlarmSink()
+	sink2.issues["garage_bucket_hot-bkt"] = "101"
+	emptyData := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Buckets:   nil,
+	}
+	evaluateAlarms(emptyData, cfg, sink2)
+	if _, ok := sink2.issues["garage_bucket_hot-bkt"]; !ok {
+		t.Fatal("empty bucket list must not close tracked Redmine issues")
+	}
+}
+
+func TestFollowerClearsClusterAlarmsAndSkipsRedmine(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+	sink.issues["garage_bucket_existing"] = "77"
+
+	data := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  false,
+		Cluster: &ClusterStatus{
+			Health: &ClusterHealthSummary{Status: "unavailable", Partitions: 256, PartitionsQuorum: 100, StorageNodes: 4, StorageNodesUp: 2},
+		},
+		Buckets: []BucketSummary{
+			{Name: "hot-bkt", ID: "id1", Bytes: 950, MaxSize: u64Ptr(1000), SizePct: 95},
+		},
+	}
+
+	evaluateAlarms(data, cfg, sink)
+
+	if len(sink.cleared) != len(clusterAlarmKeys) {
+		t.Errorf("cleared %d cluster keys, want %d", len(sink.cleared), len(clusterAlarmKeys))
+	}
+	if _, ok := sink.findDown("garage_cluster_health"); ok {
+		t.Fatal("follower must not fire cluster health alarm")
+	}
+	if _, ok := sink.issues["garage_bucket_hot-bkt"]; ok {
+		t.Fatal("follower must not open bucket Redmine issue")
+	}
+	if _, ok := sink.closed["garage_bucket_existing"]; ok {
+		t.Fatal("follower must not close existing Redmine issues")
+	}
+}
+
+func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+
+	data := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, LatencyMs: 650, Status: "warning"},
+		LMDB: &LMDBStats{
+			DataPath:      "/var/lib/garage/meta/db.lmdb/data.mdb",
+			FreelistPages: 4096,
+			FreelistBytes: 16 * bytesPerMiB,
+			MapSizeBytes:  1000,
+			MapUsedBytes:  920,
+			MapUsagePct:   92.0,
+		},
+		Disks: []DiskStatus{
+			{Role: "data", Path: "/mnt/garage/disk1", Accessible: false, Status: "critical", Error: "input/output error"},
+		},
+		BlockErrors: &BlockErrorSummary{Total: 10, Referenced: 1, Unreferenced: 9},
+		Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: 1},
+		RPCConn:     RPCConnStatus{Port: 3901, Established: 120, WarnThreshold: 64, Exceeded: true},
+		IsLeader:    false,
+	}
+
+	evaluateAlarms(data, cfg, sink)
+
+	if c, ok := sink.findDown("garage_lmdb_freelist"); !ok || !strings.Contains(c.message, "[CRITICAL]") {
+		t.Errorf("expected CRITICAL freelist alarm, got %+v, ok=%v", c, ok)
+	}
+	if c, ok := sink.findDown("garage_lmdb_map"); !ok || !strings.Contains(c.message, "[CRITICAL]") {
+		t.Errorf("expected CRITICAL map alarm, got %+v, ok=%v", c, ok)
+	}
+	if c, ok := sink.findDown("garage_disk_mnt-garage-disk1"); !ok || !c.noInterval {
+		t.Errorf("expected immediate (noInterval) disk EIO alarm, got %+v, ok=%v", c, ok)
+	}
+	if _, ok := sink.findDown("garage_block_errors_ref"); !ok {
+		t.Error("expected referenced block error alarm")
+	}
+	if _, ok := sink.findDown("garage_block_errors_unref"); ok {
+		t.Error("unreferenced count 9 < 100 should not fire warning alarm")
+	}
+	if c, ok := sink.findDown("garage_block_corruption"); !ok || !c.noInterval {
+		t.Errorf("expected immediate block corruption alarm, got %+v, ok=%v", c, ok)
+	}
+	if _, ok := sink.findDown("garage_rpc_conn"); !ok {
+		t.Error("expected RPC connection warning alarm")
+	}
+	if _, ok := sink.findDown("garage_health"); !ok {
+		t.Error("expected /health latency warning alarm")
+	}
+}
+
+func TestCollectEndToEndAndRenderCLI(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/GetNodeInfo":
+			w.Write([]byte(`{"success":{"node-01":{"nodeId":"node-01","garageVersion":"v2.6.0","dbEngine":"lmdb","hostname":"pve91.ist1"}},"error":{}}`))
+		case "/v2/GetClusterHealth":
+			w.Write([]byte(`{"status":"healthy","knownNodes":1,"connectedNodes":1,"storageNodes":1,"storageNodesUp":1,"partitions":256,"partitionsQuorum":256,"partitionsAllOk":256}`))
+		case "/v2/GetClusterStatus":
+			w.Write([]byte(`{"layoutVersion":5,"nodes":[{"id":"node-01","hostname":"pve91.ist1","garageVersion":"v2.6.0","isUp":true,"draining":false}]}`))
+		case "/v2/GetClusterLayout":
+			w.Write([]byte(`{"version":5,"stagedRoleChanges":[]}`))
+		case "/v2/GetClusterLayoutHistory":
+			w.Write([]byte(`{"currentVersion":5,"minAck":5,"versions":[{"version":5,"status":"Current","storageNodes":1,"gatewayNodes":0}]}`))
+		case "/v2/ListBucketsInfo":
+			w.Write([]byte(`[{"id":"b1","globalAliases":["media"],"objects":50,"bytes":500,"quotas":{"maxSize":1000}}]`))
+		case "/v2/ListBlockErrors":
+			w.Write([]byte(`{"success":{"node-01":[]},"error":{}}`))
+		case "/v2/GetNodeStatistics":
+			w.Write([]byte(`{"success":{"node-01":{"freeform":"","blockManagerStats":{"rcEntries":10,"resyncQueueLen":0,"resyncErrors":0},"tableStats":[]}},"error":{}}`))
+		case "/v2/ListWorkers":
+			w.Write([]byte(`{"success":{"node-01":[{"id":1,"name":"Block scrub worker","state":"idle","errors":0,"consecutiveErrors":0,"persistentErrors":0}]},"error":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := defaultGarageConfig()
+	cfg.Garage.AdminURL = srv.URL
+	cfg.Garage.AdminToken = "tok"
+	cfg.Alarm.Enabled = boolPtr(true)
+
+	sink := newFakeAlarmSink()
+	deps := collectorDeps{
+		serviceActive: func(string) bool { return true },
+		diskProbe: func(string) (statfsResult, error) {
+			return statfsResult{TotalBytes: 1000, AvailBytes: 800, UsedBytes: 200}, nil
+		},
+		readLMDB: func(string) (*LMDBStats, error) {
+			return &LMDBStats{PageSize: 4096, FreelistPages: 10, FreelistBytes: 40960, MapSizeBytes: 1 << 30, MapUsedBytes: 1 << 20, MapUsagePct: 0.1, Status: "ok"}, nil
+		},
+		countRPC: func(port, warn int) RPCConnStatus {
+			return RPCConnStatus{Port: port, Established: 6, WarnThreshold: warn}
+		},
+		alarmSink: sink,
+		cache:     newMemCacheStore(),
+	}
+
+	data := collectGarageHealthDataWithDeps(cfg, "pve91.ist1", deps)
+	if !data.IsHealthy {
+		t.Fatalf("expected healthy data, downs=%+v", sink.downs)
+	}
+	if !data.IsLeader || data.LeaderNodeID != "node-01" {
+		t.Fatalf("expected node-01 to be elected leader, got isLeader=%v leader=%q", data.IsLeader, data.LeaderNodeID)
+	}
+
+	rendered := RenderGarageHealthCLI(data, "1.0.0")
+	for _, want := range []string{"monokit garageHealth", "Garage Node", "Cluster Health", "Buckets (1)", "media"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("CLI output missing %q:\n%s", want, rendered)
+		}
+	}
+}

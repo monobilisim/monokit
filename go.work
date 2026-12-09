@@ -4,6 +4,7 @@ toolchain go1.26.6
 
 use (
 	.
+	./garageHealth
 	./k8sHealth
 	./pritunlHealth
 	./redisHealth
