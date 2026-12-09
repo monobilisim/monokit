@@ -160,6 +160,9 @@ alarm:
 	if cfg.Garage.Thresholds.LMDBMapWarnPct != 85 {
 		t.Errorf("default LMDBMapWarnPct = %v, want 85", cfg.Garage.Thresholds.LMDBMapWarnPct)
 	}
+	if cfg.Garage.Thresholds.BucketSizeWarnPct != 90 || cfg.Garage.Thresholds.BucketSizeCritPct != 95 || cfg.Garage.Thresholds.BucketObjectsWarnPct != 90 || cfg.Garage.Thresholds.BucketObjectsCritPct != 95 {
+		t.Errorf("unexpected default bucket thresholds: %+v", cfg.Garage.Thresholds)
+	}
 	if cfg.Garage.Thresholds.RPCConnWarn != 1000 || cfg.Garage.Thresholds.BlockErrorsUnrefWarn != 10000 || cfg.Garage.Thresholds.ResyncQueueWarn != 0 || cfg.Garage.Thresholds.WorkerConsecutiveErrorsWarn != 5 {
 		t.Errorf("unexpected prod threshold defaults: %+v", cfg.Garage.Thresholds)
 	}

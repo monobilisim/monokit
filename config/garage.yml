@@ -21,10 +21,10 @@ garage:
     metadata_disk_crit_pct: 90
     data_disk_warn_pct: 85
     data_disk_crit_pct: 95
-    bucket_size_warn_pct: 80
-    bucket_size_crit_pct: 90
-    bucket_objects_warn_pct: 80
-    bucket_objects_crit_pct: 90
+    bucket_size_warn_pct: 90
+    bucket_size_crit_pct: 95
+    bucket_objects_warn_pct: 90
+    bucket_objects_crit_pct: 95
     unfinished_multipart_warn_gb: 10
     block_errors_unreferenced_warn: 10000
     rpc_conn_warn: 1000

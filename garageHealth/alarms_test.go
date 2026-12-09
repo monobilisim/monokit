@@ -4,6 +4,7 @@ package garageHealth
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,27 +19,34 @@ type alarmCall struct {
 }
 
 type fakeAlarmSink struct {
-	downs     []alarmCall
-	ups       []alarmCall
-	cleared   []string
-	issues    map[string]string
-	subjects  map[string]string
-	closed    map[string]string
-	state     map[string]bool
-	counters  map[string]float64
-	nextID    int
-	redmineOK bool
+	downs      []alarmCall
+	ups        []alarmCall
+	cleared    []string
+	issues     map[string]string
+	subjects   map[string]string
+	createMsgs map[string]string
+	updateMsgs map[string][]string
+	percents   map[string]float64
+	clearedPct []string
+	closed     map[string]string
+	state      map[string]bool
+	counters   map[string]float64
+	nextID     int
+	redmineOK  bool
 }
 
 func newFakeAlarmSink() *fakeAlarmSink {
 	return &fakeAlarmSink{
-		issues:    make(map[string]string),
-		subjects:  make(map[string]string),
-		closed:    make(map[string]string),
-		state:     make(map[string]bool),
-		counters:  make(map[string]float64),
-		nextID:    100,
-		redmineOK: true,
+		issues:     make(map[string]string),
+		subjects:   make(map[string]string),
+		createMsgs: make(map[string]string),
+		updateMsgs: make(map[string][]string),
+		percents:   make(map[string]float64),
+		closed:     make(map[string]string),
+		state:      make(map[string]bool),
+		counters:   make(map[string]float64),
+		nextID:     100,
+		redmineOK:  true,
 	}
 }
 
@@ -54,13 +62,50 @@ func (f *fakeAlarmSink) ClearAlarmState(service string) {
 	f.cleared = append(f.cleared, service)
 }
 
-func (f *fakeAlarmSink) IssueCheckDown(service, subject, _ string) {
+func (f *fakeAlarmSink) IssueCheckDown(service, subject, message string) {
 	if _, exists := f.issues[service]; !exists && f.redmineOK {
 		f.nextID++
 		f.issues[service] = fmt.Sprintf("%d", f.nextID)
+		f.createMsgs[service] = message
 	}
 	f.subjects[service] = subject
 	delete(f.closed, service)
+}
+
+func (f *fakeAlarmSink) IssueCheckDownOnIncrease(service, subject, createMessage, updateMessage, partition string, currentPct float64) {
+	key := service + "\x00" + partition
+	if _, exists := f.issues[service]; !exists {
+		if f.redmineOK {
+			f.nextID++
+			f.issues[service] = fmt.Sprintf("%d", f.nextID)
+		}
+		f.subjects[service] = subject
+		f.createMsgs[service] = createMessage
+		f.percents[key] = currentPct
+		delete(f.closed, service)
+		return
+	}
+	f.subjects[service] = subject
+	prev, found := f.percents[key]
+	if !found || math.Round(currentPct) > math.Round(prev) {
+		f.updateMsgs[service] = append(f.updateMsgs[service], updateMessage)
+		f.percents[key] = currentPct
+	}
+}
+
+func (f *fakeAlarmSink) IssueLastReportedPercent(service, partition string) (float64, bool) {
+	v, ok := f.percents[service+"\x00"+partition]
+	return v, ok
+}
+
+func (f *fakeAlarmSink) IssueClearPercentTracking(service string) {
+	f.clearedPct = append(f.clearedPct, service)
+	prefix := service + "\x00"
+	for k := range f.percents {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.percents, k)
+		}
+	}
 }
 
 func (f *fakeAlarmSink) IssueCheckUp(service, message string) {
@@ -264,13 +309,15 @@ func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
 	sink := newFakeAlarmSink()
 	sink.issues["garage_bucket_deleted-bkt"] = "55"
 	sink.issues["garage_bucket_recovered-bkt"] = "56"
+	sink.issues["garage_bucket_ignored-bkt"] = "57"
 
 	data := &GarageHealthData{
 		Service:   ServiceStatus{Name: "garage.service", Active: true},
 		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
 		IsLeader:  true,
 		Buckets: []BucketSummary{
-			{Name: "hot-bkt", ID: "id1", Bytes: 950, MaxSize: u64Ptr(1000), SizePct: 95, Objects: 10},
+			{Name: "hot-bkt", ID: "id1", Bytes: 950, MaxSize: u64Ptr(1000), SizePct: 95.4, Objects: 10},
+			{Name: "below-90-bkt", ID: "id5", Bytes: 850, MaxSize: u64Ptr(1000), SizePct: 85, Objects: 10},
 			{Name: "recovered-bkt", ID: "id2", Bytes: 500, MaxSize: u64Ptr(1000), SizePct: 50, Objects: 10},
 			{Name: "ignored-bkt", ID: "id3", Bytes: 990, MaxSize: u64Ptr(1000), SizePct: 99, Ignored: true},
 			{Name: "mpu-bkt", ID: "id4", Bytes: 100, MaxSize: u64Ptr(1000), SizePct: 10, UnfinishedMultipartUploads: 3, UnfinishedMultipartBytes: 12 * bytesPerGiB},
@@ -282,14 +329,33 @@ func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
 	if _, ok := sink.issues["garage_bucket_hot-bkt"]; !ok {
 		t.Fatal("expected Redmine issue opened for hot-bkt")
 	}
+	wantSubj := "mono-garage için hot-bkt Garage bucket doluluk seviyesi %90 üstüne çıktı"
+	if got := sink.subjects["garage_bucket_hot-bkt"]; got != wantSubj {
+		t.Errorf("Redmine subject = %q, want %q", got, wantSubj)
+	}
+	if _, ok := sink.issues["garage_bucket_below-90-bkt"]; ok {
+		t.Fatal("85% bucket must not open a Redmine issue under 90% threshold")
+	}
 	if _, ok := sink.issues["garage_bucket_ignored-bkt"]; ok {
-		t.Fatal("ignored bucket must not open a Redmine issue")
+		t.Fatal("ignored bucket Redmine issue should be closed")
 	}
-	if _, ok := sink.closed["garage_bucket_deleted-bkt"]; !ok {
-		t.Fatal("deleted bucket Redmine issue should be closed")
+
+	wantClosed := map[string]string{
+		"garage_bucket_deleted-bkt":   "mono-garage için deleted-bkt Garage bucket'ı artık mevcut değil, kapatılıyor.",
+		"garage_bucket_recovered-bkt": "mono-garage için recovered-bkt Garage bucket doluluk seviyesi %90 altına indi, kapatılıyor.",
+		"garage_bucket_ignored-bkt":   "mono-garage için ignored-bkt Garage bucket'ı hariç tutulduğu için kapatılıyor.",
 	}
-	if _, ok := sink.closed["garage_bucket_recovered-bkt"]; !ok {
-		t.Fatal("recovered bucket Redmine issue should be closed")
+	clearedPctSet := make(map[string]bool, len(sink.clearedPct))
+	for _, svc := range sink.clearedPct {
+		clearedPctSet[svc] = true
+	}
+	for svc, wantMsg := range wantClosed {
+		if got := sink.closed[svc]; got != wantMsg {
+			t.Errorf("closed[%s] = %q, want %q", svc, got, wantMsg)
+		}
+		if !clearedPctSet[svc] {
+			t.Errorf("expected IssueClearPercentTracking(%s) on close", svc)
+		}
 	}
 
 	bktAlarm, ok := sink.findDown("garage_buckets")
@@ -299,15 +365,43 @@ func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
 	if bktAlarm.identifier != "mono-garage" {
 		t.Errorf("cluster alarm identifier = %q, want mono-garage", bktAlarm.identifier)
 	}
-	if !strings.Contains(bktAlarm.message, "hot-bkt") || !strings.Contains(bktAlarm.message, "https://destek.example.com/issues/") {
-		t.Errorf("bucket alarm missing bucket name or Redmine link: %s", bktAlarm.message)
+	wantPrefix := "Garage bucket usage level has exceeded 90% for the following buckets;\n\n"
+	if !strings.HasPrefix(bktAlarm.message, wantPrefix) {
+		t.Errorf("bucket alarm prefix mismatch:\n%s", bktAlarm.message)
+	}
+	for _, want := range []string{"| %", "| Used", "| Total", "| Bucket", "| 95", "hot-bkt", "Redmine Issue (hot-bkt): https://destek.example.com/issues/"} {
+		if !strings.Contains(bktAlarm.message, want) {
+			t.Errorf("bucket alarm missing %q:\n%s", want, bktAlarm.message)
+		}
+	}
+	if strings.Contains(bktAlarm.message, "below-90-bkt") {
+		t.Errorf("85%% bucket must not appear in exceeded table:\n%s", bktAlarm.message)
 	}
 
 	if _, ok := sink.findDown("garage_multipart_uploads"); ok {
 		t.Fatal("retired garage_multipart_uploads must not fire alarm")
 	}
-	if !data.Buckets[3].MultipartExceeded {
+	if !data.Buckets[4].MultipartExceeded {
 		t.Fatal("unfinished multipart exceeded flag should still populate for UI")
+	}
+
+	sink.downs = nil
+	sink.ups = nil
+	allLow := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Buckets: []BucketSummary{
+			{Name: "hot-bkt", ID: "id1", Bytes: 850, MaxSize: u64Ptr(1000), SizePct: 85, Objects: 10},
+		},
+	}
+	evaluateAlarms(allLow, cfg, sink)
+	upAlarm, ok := sink.findUp("garage_buckets")
+	if !ok {
+		t.Fatal("expected garage_buckets recovery alarm")
+	}
+	if upAlarm.message != "All Garage buckets are below 90% usage." {
+		t.Errorf("recovery message = %q, want %q", upAlarm.message, "All Garage buckets are below 90% usage.")
 	}
 
 	sink2 := newFakeAlarmSink()
@@ -321,6 +415,81 @@ func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
 	evaluateAlarms(emptyData, cfg, sink2)
 	if _, ok := sink2.issues["garage_bucket_hot-bkt"]; !ok {
 		t.Fatal("empty bucket list must not close tracked Redmine issues")
+	}
+}
+
+func TestBucketPercentIncreaseRedmineUpdateAndObjectsTable(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	cfg.Garage.ClusterName = "mono-garage"
+	sink := newFakeAlarmSink()
+
+	runSize := func(pct float64) {
+		sink.downs = nil
+		sink.ups = nil
+		data := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			IsLeader:  true,
+			Buckets: []BucketSummary{
+				{Name: "hot-bkt", ID: "id1", Bytes: uint64(pct * 10), MaxSize: u64Ptr(1000), SizePct: pct, Objects: 10},
+			},
+		}
+		evaluateAlarms(data, cfg, sink)
+	}
+
+	runSize(91.2)
+	createMsg := sink.createMsgs["garage_bucket_hot-bkt"]
+	if strings.Contains(createMsg, "doluluk yükseldi") {
+		t.Errorf("initial Redmine description must not contain delta banner: %s", createMsg)
+	}
+	if !strings.Contains(createMsg, "| 91") || !strings.Contains(createMsg, "hot-bkt") {
+		t.Errorf("initial Redmine description missing expected table row:\n%s", createMsg)
+	}
+	if len(sink.updateMsgs["garage_bucket_hot-bkt"]) != 0 {
+		t.Fatalf("initial run must not post update notes, got %v", sink.updateMsgs["garage_bucket_hot-bkt"])
+	}
+
+	runSize(91.4)
+	if len(sink.updateMsgs["garage_bucket_hot-bkt"]) != 0 {
+		t.Fatalf("same rounded percent (91 -> 91) must not post update note, got %v", sink.updateMsgs["garage_bucket_hot-bkt"])
+	}
+
+	runSize(94.0)
+	updates := sink.updateMsgs["garage_bucket_hot-bkt"]
+	if len(updates) != 1 {
+		t.Fatalf("expected 1 update note on 91 -> 94 increase, got %d (%v)", len(updates), updates)
+	}
+	wantDelta := "**hot-bkt bucket'ı için doluluk yükseldi: %91 → %94**\n"
+	if !strings.HasPrefix(updates[0], wantDelta) {
+		t.Errorf("update note prefix = %q, want prefix %q", updates[0], wantDelta)
+	}
+	if !strings.Contains(updates[0], "| 94") || !strings.Contains(updates[0], "| Bucket") {
+		t.Errorf("update note missing table:\n%s", updates[0])
+	}
+
+	objSink := newFakeAlarmSink()
+	objData := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Buckets: []BucketSummary{
+			{Name: "obj-bkt", ID: "id2", Bytes: 2048, Objects: 920, MaxObjects: u64Ptr(1000), ObjectsPct: 92.4},
+		},
+	}
+	evaluateAlarms(objData, cfg, objSink)
+	alarm, ok := objSink.findDown("garage_buckets")
+	if !ok {
+		t.Fatal("expected garage_buckets alarm for objects-only quota breach")
+	}
+	for _, want := range []string{"| 92", "920 objs", "1000 objs", "obj-bkt"} {
+		if !strings.Contains(alarm.message, want) {
+			t.Errorf("objects-only bucket table missing %q:\n%s", want, alarm.message)
+		}
+	}
+	wantObjSubj := "mono-garage için obj-bkt Garage bucket doluluk seviyesi %90 üstüne çıktı"
+	if got := objSink.subjects["garage_bucket_obj-bkt"]; got != wantObjSubj {
+		t.Errorf("objects-only Redmine subject = %q, want %q", got, wantObjSubj)
 	}
 }
 

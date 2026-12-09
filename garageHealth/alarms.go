@@ -59,6 +59,9 @@ type AlarmSink interface {
 	AlarmUp(identifier, service, message string, noInterval bool, upInterval float64)
 	ClearAlarmState(service string)
 	IssueCheckDown(service, subject, message string)
+	IssueCheckDownOnIncrease(service, subject, createMessage, updateMessage, partition string, currentPct float64)
+	IssueLastReportedPercent(service, partition string) (float64, bool)
+	IssueClearPercentTracking(service string)
 	IssueCheckUp(service, message string)
 	IssueShow(service string) string
 	IssueTrackedServices(prefix string) []string
@@ -93,6 +96,18 @@ func (defaultAlarmSink) ClearAlarmState(service string) {
 
 func (defaultAlarmSink) IssueCheckDown(service, subject, message string) {
 	issues.CheckDown(service, subject, message, false, 0)
+}
+
+func (defaultAlarmSink) IssueCheckDownOnIncrease(service, subject, createMessage, updateMessage, partition string, currentPct float64) {
+	issues.CheckDownOnIncrease(service, subject, createMessage, updateMessage, partition, currentPct)
+}
+
+func (defaultAlarmSink) IssueLastReportedPercent(service, partition string) (float64, bool) {
+	return issues.LastReportedPercent(service, partition)
+}
+
+func (defaultAlarmSink) IssueClearPercentTracking(service string) {
+	issues.ClearAllPercentTracking(service)
 }
 
 func (defaultAlarmSink) IssueCheckUp(service, message string) {
@@ -528,6 +543,7 @@ func evaluateBucketAlarms(
 		return false
 	}
 
+	limit := strconv.FormatFloat(cfg.Garage.Thresholds.BucketSizeWarnPct, 'f', 0, 64)
 	hasUnhealthy := false
 	var exceeded []BucketSummary
 	var issueLinks []string
@@ -578,9 +594,18 @@ func evaluateBucketAlarms(
 			exceeded = append(exceeded, *b)
 
 			if enabled {
+				bLimit := limit
+				if !b.SizeExceeded && b.ObjectsExceeded {
+					bLimit = strconv.FormatFloat(cfg.Garage.Thresholds.BucketObjectsWarnPct, 'f', 0, 64)
+				}
 				_, tableOnly := createExceededBucketTable([]BucketSummary{*b}, cfg)
-				subject := fmt.Sprintf("%s için %s Garage bucket kota kullanımı eşiği aştı (%s)", clusterID, b.Name, b.Severity)
-				sink.IssueCheckDown(svc, subject, tableOnly)
+				pct := bucketReportPercent(*b)
+				subject := clusterID + " için " + b.Name + " Garage bucket doluluk seviyesi %" + bLimit + " üstüne çıktı"
+				updateMsg := tableOnly
+				if deltaStr, ok := formatBucketPercentDelta(sink, svc, b.Name, pct); ok {
+					updateMsg = deltaStr + "\n" + tableOnly
+				}
+				sink.IssueCheckDownOnIncrease(svc, subject, tableOnly, updateMsg, b.Name, pct)
 				if id := sink.IssueShow(svc); id != "" {
 					issueLinks = append(issueLinks, "Redmine Issue ("+b.Name+"): "+sink.RedmineDisplayURL()+"/issues/"+id)
 				}
@@ -601,10 +626,13 @@ func evaluateBucketAlarms(
 			case !ok:
 				name := strings.TrimPrefix(svc, bucketIssuePrefix)
 				sink.IssueCheckUp(svc, clusterID+" için "+name+" Garage bucket'ı artık mevcut değil, kapatılıyor.")
+				sink.IssueClearPercentTracking(svc)
 			case b.Ignored:
 				sink.IssueCheckUp(svc, clusterID+" için "+b.Name+" Garage bucket'ı hariç tutulduğu için kapatılıyor.")
+				sink.IssueClearPercentTracking(svc)
 			case !b.SizeExceeded && !b.ObjectsExceeded:
-				sink.IssueCheckUp(svc, clusterID+" için "+b.Name+" Garage bucket kota kullanımı eşik altına indi, kapatılıyor.")
+				sink.IssueCheckUp(svc, clusterID+" için "+b.Name+" Garage bucket doluluk seviyesi %"+limit+" altına indi, kapatılıyor.")
+				sink.IssueClearPercentTracking(svc)
 			}
 		}
 	}
@@ -616,43 +644,53 @@ func evaluateBucketAlarms(
 		}
 		clusterDown("garage_buckets", fullMsg, false)
 	} else {
-		clusterUp("garage_buckets", "All Garage buckets are within configured quota thresholds.", false)
+		clusterUp("garage_buckets", "All Garage buckets are below "+limit+"% usage.", false)
 	}
 
 	return hasUnhealthy
 }
 
+func bucketReportPercent(b BucketSummary) float64 {
+	if !b.SizeExceeded && b.ObjectsExceeded {
+		return b.ObjectsPct
+	}
+	return b.SizePct
+}
+
+func formatBucketPercentDelta(sink AlarmSink, service, bucketName string, currentPct float64) (string, bool) {
+	previousPct, found := sink.IssueLastReportedPercent(service, bucketName)
+	if !found || math.Round(currentPct) <= math.Round(previousPct) {
+		return "", false
+	}
+	line := "**" + bucketName + " bucket'ı için doluluk yükseldi: %" +
+		strconv.FormatFloat(previousPct, 'f', 0, 64) + " → %" +
+		strconv.FormatFloat(currentPct, 'f', 0, 64) + "**"
+	return line, true
+}
+
 func createExceededBucketTable(exceeded []BucketSummary, cfg GarageConfig) (string, string) {
 	var rows [][]string
 	for _, b := range exceeded {
-		sizeQuota := "-"
-		sizePct := "-"
-		if b.MaxSize != nil && *b.MaxSize > 0 {
-			sizeQuota = common.ConvertBytes(*b.MaxSize)
-			sizePct = strconv.FormatFloat(math.Floor(b.SizePct), 'f', 0, 64) + "%"
-		}
-		objPct := "-"
-		if b.MaxObjects != nil && *b.MaxObjects > 0 {
-			objPct = strconv.FormatFloat(math.Floor(b.ObjectsPct), 'f', 0, 64) + "%"
+		pct := b.SizePct
+		used := common.ConvertBytes(b.Bytes)
+		total := "-"
+		if !b.SizeExceeded && b.ObjectsExceeded && b.MaxObjects != nil && *b.MaxObjects > 0 {
+			pct = b.ObjectsPct
+			used = strconv.FormatUint(b.Objects, 10) + " objs"
+			total = strconv.FormatUint(*b.MaxObjects, 10) + " objs"
+		} else if b.MaxSize != nil && *b.MaxSize > 0 {
+			total = common.ConvertBytes(*b.MaxSize)
 		}
 		rows = append(rows, []string{
+			strconv.FormatFloat(math.Floor(pct), 'f', 0, 64),
+			used,
+			total,
 			b.Name,
-			common.ConvertBytes(b.Bytes),
-			sizeQuota,
-			sizePct,
-			strconv.FormatUint(b.Objects, 10),
-			objPct,
-			b.Severity,
 		})
 	}
-	tableOnly := renderMarkdownTable([]string{"BUCKET", "USED", "QUOTA", "SIZE%", "OBJECTS", "OBJ%", "LEVEL"}, rows)
-	fullMsg := fmt.Sprintf("Garage bucket quota usage exceeded thresholds (size %.0f%%/%.0f%%, objects %.0f%%/%.0f%%):\n\n%s",
-		cfg.Garage.Thresholds.BucketSizeWarnPct,
-		cfg.Garage.Thresholds.BucketSizeCritPct,
-		cfg.Garage.Thresholds.BucketObjectsWarnPct,
-		cfg.Garage.Thresholds.BucketObjectsCritPct,
-		tableOnly,
-	)
+	tableOnly := renderMarkdownTable([]string{"%", "Used", "Total", "Bucket"}, rows)
+	limit := strconv.FormatFloat(cfg.Garage.Thresholds.BucketSizeWarnPct, 'f', 0, 64)
+	fullMsg := "Garage bucket usage level has exceeded " + limit + "% for the following buckets;\n\n" + tableOnly
 	return fullMsg, tableOnly
 }
 
