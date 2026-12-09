@@ -171,15 +171,15 @@ type ClusterHealthSummary struct {
 }
 
 type NodeSummary struct {
-	ID              string  `json:"id"`
-	Hostname        string  `json:"hostname"`
-	GarageVersion   string  `json:"garage_version"`
-	IsUp            bool    `json:"is_up"`
-	Draining        bool    `json:"draining"`
-	LastSeenSecsAgo *int64  `json:"last_seen_secs_ago,omitempty"`
-	ResyncQueueLen  *int64  `json:"resync_queue_len,omitempty"`
-	DataUsedPct     float64 `json:"data_used_pct,omitempty"`
-	MetaUsedPct     float64 `json:"meta_used_pct,omitempty"`
+	ID              string   `json:"id"`
+	Hostname        string   `json:"hostname"`
+	GarageVersion   string   `json:"garage_version"`
+	IsUp            bool     `json:"is_up"`
+	Draining        bool     `json:"draining"`
+	LastSeenSecsAgo *int64   `json:"last_seen_secs_ago,omitempty"`
+	ResyncQueueLen  *int64   `json:"resync_queue_len,omitempty"`
+	DataUsedPct     *float64 `json:"data_used_pct,omitempty"`
+	MetaUsedPct     *float64 `json:"meta_used_pct,omitempty"`
 }
 
 type BucketSummary struct {

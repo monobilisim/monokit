@@ -380,12 +380,20 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 				ResyncQueueLen:  n.ResyncQueueLen,
 			}
 			if n.DataPartition != nil && n.DataPartition.Total > 0 {
-				used := n.DataPartition.Total - n.DataPartition.Available
-				ns.DataUsedPct = float64(used) * 100 / float64(n.DataPartition.Total)
+				var used uint64
+				if n.DataPartition.Total >= n.DataPartition.Available {
+					used = n.DataPartition.Total - n.DataPartition.Available
+				}
+				pct := float64(used) * 100 / float64(n.DataPartition.Total)
+				ns.DataUsedPct = &pct
 			}
 			if n.MetadataPartition != nil && n.MetadataPartition.Total > 0 {
-				used := n.MetadataPartition.Total - n.MetadataPartition.Available
-				ns.MetaUsedPct = float64(used) * 100 / float64(n.MetadataPartition.Total)
+				var used uint64
+				if n.MetadataPartition.Total >= n.MetadataPartition.Available {
+					used = n.MetadataPartition.Total - n.MetadataPartition.Available
+				}
+				pct := float64(used) * 100 / float64(n.MetadataPartition.Total)
+				ns.MetaUsedPct = &pct
 			}
 			cluster.Nodes = append(cluster.Nodes, ns)
 			if n.IsUp && n.GarageVersion != "" {

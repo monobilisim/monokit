@@ -134,7 +134,21 @@ func (g *GarageHealthData) RenderCompact() string {
 			} else if n.Draining {
 				state = "draining"
 			}
-			sb.WriteString(common.SimpleStatusListItem("  Node "+name, fmt.Sprintf("%s (%s, data %.1f%%, meta %.1f%%)", state, n.GarageVersion, n.DataUsedPct, n.MetaUsedPct), n.IsUp && !n.Draining))
+			var details []string
+			if n.GarageVersion != "" {
+				details = append(details, n.GarageVersion)
+			}
+			if n.DataUsedPct != nil {
+				details = append(details, fmt.Sprintf("data %.1f%%", *n.DataUsedPct))
+			}
+			if n.MetaUsedPct != nil {
+				details = append(details, fmt.Sprintf("meta %.1f%%", *n.MetaUsedPct))
+			}
+			val := state
+			if len(details) > 0 {
+				val = fmt.Sprintf("%s (%s)", state, strings.Join(details, ", "))
+			}
+			sb.WriteString(common.SimpleStatusListItem("  Node "+name, val, n.IsUp && !n.Draining))
 			sb.WriteString("\n")
 		}
 	}

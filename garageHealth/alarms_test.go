@@ -461,3 +461,84 @@ func TestCollectEndToEndAndRenderCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerNullFieldsVersionAndUI(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/GetNodeInfo":
+			w.Write([]byte(`{"success":{"1111111111111111":{"nodeId":"1111111111111111","garageVersion":"v2.6.0","dbEngine":"lmdb","hostname":"mg-rt-c3"}},"error":{}}`))
+		case "/v2/GetClusterHealth":
+			w.Write([]byte(`{"status":"healthy","knownNodes":3,"connectedNodes":3,"storageNodes":3,"storageNodesUp":3,"partitions":256,"partitionsQuorum":256,"partitionsAllOk":256}`))
+		case "/v2/GetClusterStatus":
+			w.Write([]byte(`{"layoutVersion":1,"nodes":[` +
+				`{"id":"1111111111111111","hostname":"mg-rt-c3","garageVersion":"v2.6.0","isUp":true,"draining":false,"dataPartition":{"available":373,"total":1000},"metadataPartition":{"available":373,"total":1000}},` +
+				`{"id":"5f810615e36c2582deadbeef","hostname":null,"garageVersion":null,"isUp":true,"draining":false,"dataPartition":null,"metadataPartition":null},` +
+				`{"id":"f244ab1ea9955cc6deadbeef","hostname":null,"garageVersion":"v2.6.0","isUp":true,"draining":false,"dataPartition":null,"metadataPartition":null},` +
+				`{"id":"ff44ab1ea9955cc6deadbeef","hostname":"data-only","garageVersion":null,"isUp":true,"draining":false,"dataPartition":{"available":600,"total":1000},"metadataPartition":null}` +
+				`]}`))
+		case "/v2/GetClusterLayout":
+			w.Write([]byte(`{"version":1,"stagedRoleChanges":[]}`))
+		case "/v2/GetClusterLayoutHistory":
+			w.Write([]byte(`{"currentVersion":1,"minAck":1,"versions":[{"version":1,"status":"Current","storageNodes":3,"gatewayNodes":0}]}`))
+		case "/v2/ListBucketsInfo":
+			w.Write([]byte(`[]`))
+		case "/v2/ListBlockErrors":
+			w.Write([]byte(`{"success":{"1111111111111111":[]},"error":{}}`))
+		case "/v2/GetNodeStatistics":
+			w.Write([]byte(`{"success":{"1111111111111111":{"freeform":"","blockManagerStats":{"rcEntries":1,"resyncQueueLen":0,"resyncErrors":0},"tableStats":[]}},"error":{}}`))
+		case "/v2/ListWorkers":
+			w.Write([]byte(`{"success":{"1111111111111111":[]},"error":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := defaultGarageConfig()
+	cfg.Garage.AdminURL = srv.URL
+	cfg.Garage.AdminToken = "tok"
+	cfg.Alarm.Enabled = boolPtr(true)
+
+	sink := newFakeAlarmSink()
+	deps := collectorDeps{
+		serviceActive: func(string) bool { return true },
+		diskProbe:     defaultDiskProbe,
+		readLMDB:      ReadLMDBStats,
+		countRPC: func(port, warn int) RPCConnStatus {
+			return RPCConnStatus{Port: port, Established: 4, WarnThreshold: warn}
+		},
+		alarmSink: sink,
+		cache:     newMemCacheStore(),
+	}
+
+	data := collectGarageHealthDataWithDeps(cfg, "mg-rt-c3", deps)
+	if data.Cluster == nil {
+		t.Fatal("expected cluster status")
+	}
+	if data.Cluster.VersionMismatch {
+		t.Fatalf("null peer version must not trigger VersionMismatch, versions=%v", data.Cluster.Versions)
+	}
+	if _, ok := sink.findDown("garage_cluster_versions"); ok {
+		t.Fatal("null peer version must not emit garage_cluster_versions alarm")
+	}
+	if data.Cluster.Nodes[1].DataUsedPct != nil || data.Cluster.Nodes[1].MetaUsedPct != nil {
+		t.Fatalf("null peer partitions must stay nil, got data=%v meta=%v", data.Cluster.Nodes[1].DataUsedPct, data.Cluster.Nodes[1].MetaUsedPct)
+	}
+
+	rendered := RenderGarageHealthCLI(data, "1.0.0")
+	if strings.Contains(rendered, "(,") || strings.Contains(rendered, "data 0.0%") || strings.Contains(rendered, "meta 0.0%") || strings.Contains(rendered, "()") {
+		t.Errorf("CLI output contains malformed/fake node metadata:\n%s", rendered)
+	}
+	for _, want := range []string{
+		"up (v2.6.0, data 62.7%, meta 62.7%)",
+		"Node 5f810615e36c2582",
+		"up (v2.6.0)",
+		"up (data 40.0%)",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("CLI output missing %q:\n%s", want, rendered)
+		}
+	}
+}
