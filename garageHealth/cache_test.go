@@ -411,8 +411,12 @@ func TestTransientClusterStatusErrorDoesNotClearLeaderOrCacheError(t *testing.T)
 
 	collectGarageHealthDataWithDeps(cfg, "host-a", deps)
 
-	if len(sink.cleared) != 0 {
-		t.Fatalf("transient GetClusterStatus failure must not clear cluster alarm state, cleared=%v", sink.cleared)
+	for _, cleared := range sink.cleared {
+		for _, clusterKey := range clusterAlarmKeys {
+			if cleared == clusterKey {
+				t.Fatalf("transient GetClusterStatus failure must not clear cluster alarm key %q, cleared=%v", clusterKey, sink.cleared)
+			}
+		}
 	}
 	if _, _, _, found, _ := cache.Get(cacheKeyAPI); found {
 		t.Fatal("failed GetClusterStatus response must not be cached in health.db")

@@ -445,6 +445,13 @@ func evaluateMediumTierAlarms(
 				workerProblems = append(workerProblems, fmt.Sprintf("%s (consecutive=%d)", ew.Name, ew.ConsecutiveErrors))
 			}
 		}
+		if len(workerProblems) > 0 {
+			hasUnhealthy = true
+			localDown("garage_workers", "Garage worker errors detected: "+strings.Join(workerProblems, "; "), false)
+		} else {
+			localUp("garage_workers", "All Garage workers are free of consecutive errors", false)
+		}
+
 		if data.Workers.Scrub != nil {
 			const scrubCounterKey = "counter:scrub_persistent_errors"
 			current := data.Workers.Scrub.PersistentErrors
@@ -453,30 +460,36 @@ func evaluateMediumTierAlarms(
 			switch {
 			case !found:
 				sink.SetCounter(scrubCounterKey, float64(current))
+				localUp("garage_scrub_errors", fmt.Sprintf("No new Garage scrub errors (persistentErrors=%d)", current), false)
 			case current > prev:
+				hasUnhealthy = true
 				sink.SetCounter(scrubCounterKey, float64(current))
-				workerProblems = append(workerProblems, fmt.Sprintf("scrub persistentErrors increased by +%d (%d -> %d)", current-prev, prev, current))
+				// Immediate alarm (noInterval=true) because advancing the baseline makes the next tick see delta=0.
+				localDown("garage_scrub_errors", fmt.Sprintf("[CRITICAL] Garage scrub persistentErrors increased by +%d (%d -> %d)", current-prev, prev, current), true)
 			case current < prev:
 				sink.SetCounter(scrubCounterKey, float64(current))
 				if current > 0 {
-					workerProblems = append(workerProblems, fmt.Sprintf("scrub persistentErrors increased by +%d (0 -> %d)", current, current))
+					hasUnhealthy = true
+					localDown("garage_scrub_errors", fmt.Sprintf("[CRITICAL] Garage scrub persistentErrors increased by +%d (0 -> %d)", current, current), true)
+				} else {
+					localUp("garage_scrub_errors", "No new Garage scrub errors (persistentErrors=0)", false)
 				}
+			default:
+				localUp("garage_scrub_errors", fmt.Sprintf("No new Garage scrub errors (persistentErrors=%d)", current), false)
 			}
-		}
-		if len(workerProblems) > 0 {
-			hasUnhealthy = true
-			localDown("garage_workers", "Garage worker errors detected: "+strings.Join(workerProblems, "; "), false)
-		} else {
-			localUp("garage_workers", "All Garage workers are free of consecutive/persistent errors", false)
 		}
 	}
 
-	if data.NodeStats != nil && data.NodeStats.Error == "" && cfg.Garage.Thresholds.ResyncQueueWarn > 0 {
-		if data.NodeStats.ResyncQueueLen >= cfg.Garage.Thresholds.ResyncQueueWarn {
-			hasUnhealthy = true
-			localDown("garage_resync_queue", fmt.Sprintf("[WARNING] Garage resync queue length is %d (warn >= %d)", data.NodeStats.ResyncQueueLen, cfg.Garage.Thresholds.ResyncQueueWarn), false)
+	if data.NodeStats != nil && data.NodeStats.Error == "" {
+		if cfg.Garage.Thresholds.ResyncQueueWarn > 0 {
+			if data.NodeStats.ResyncQueueLen >= cfg.Garage.Thresholds.ResyncQueueWarn {
+				hasUnhealthy = true
+				localDown("garage_resync_queue", fmt.Sprintf("[WARNING] Garage resync queue length is %d (warn >= %d)", data.NodeStats.ResyncQueueLen, cfg.Garage.Thresholds.ResyncQueueWarn), false)
+			} else {
+				localUp("garage_resync_queue", fmt.Sprintf("Garage resync queue normal (%d)", data.NodeStats.ResyncQueueLen), false)
+			}
 		} else {
-			localUp("garage_resync_queue", fmt.Sprintf("Garage resync queue normal (%d)", data.NodeStats.ResyncQueueLen), false)
+			sink.ClearAlarmState("garage_resync_queue")
 		}
 	}
 

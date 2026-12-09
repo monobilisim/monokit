@@ -802,7 +802,10 @@ func TestScrubPersistentErrorsDeltaAndWorkerConsecutiveThreshold(t *testing.T) {
 		t.Fatal("baseline scrub=647 and consecutive=1 (<5) must stay healthy")
 	}
 	if _, ok := sink.findDown("garage_workers"); ok {
-		t.Fatal("baseline scrub=647 and consecutive=1 must not alarm")
+		t.Fatal("consecutive=1 must not alarm garage_workers")
+	}
+	if _, ok := sink.findDown("garage_scrub_errors"); ok {
+		t.Fatal("baseline scrub=647 must not alarm garage_scrub_errors")
 	}
 
 	d2 := run(647, 4)
@@ -814,25 +817,28 @@ func TestScrubPersistentErrorsDeltaAndWorkerConsecutiveThreshold(t *testing.T) {
 	if d3.IsHealthy {
 		t.Fatal("scrub persistentErrors increase (647 -> 650) must alert")
 	}
-	c, ok := sink.findDown("garage_workers")
-	if !ok || !strings.Contains(c.message, "scrub persistentErrors increased by +3 (647 -> 650)") {
-		t.Fatalf("unexpected scrub delta alarm: %+v, ok=%v", c, ok)
+	c, ok := sink.findDown("garage_scrub_errors")
+	if !ok || !c.noInterval || !strings.Contains(c.message, "scrub persistentErrors increased by +3 (647 -> 650)") {
+		t.Fatalf("expected immediate garage_scrub_errors alarm, got %+v, ok=%v", c, ok)
+	}
+	if _, ok := sink.findDown("garage_workers"); ok {
+		t.Fatal("scrub delta must not fire garage_workers")
 	}
 
 	d4 := run(650, 0)
 	if !d4.IsHealthy {
 		t.Fatal("unchanged scrub=650 should recover")
 	}
-	if _, ok := sink.findUp("garage_workers"); !ok {
-		t.Fatal("expected garage_workers recovery")
+	if _, ok := sink.findUp("garage_scrub_errors"); !ok {
+		t.Fatal("expected garage_scrub_errors recovery")
 	}
 
 	d5 := run(650, 5)
 	if d5.IsHealthy {
 		t.Fatal("consecutiveErrors=5 (>=5) must alert")
 	}
-	if c, ok := sink.findDown("garage_workers"); !ok || !strings.Contains(c.message, "consecutive=5") {
-		t.Fatalf("expected consecutive=5 alarm, got %+v, ok=%v", c, ok)
+	if c, ok := sink.findDown("garage_workers"); !ok || c.noInterval || !strings.Contains(c.message, "consecutive=5") {
+		t.Fatalf("expected interval-gated garage_workers consecutive=5 alarm, got %+v, ok=%v", c, ok)
 	}
 }
 
@@ -852,6 +858,16 @@ func TestResyncQueueWarnZeroDisablesAlarm(t *testing.T) {
 	}
 	if _, ok := sink.findDown("garage_resync_queue"); ok {
 		t.Fatal("resync_queue_warn=0 must not fire resync alarm")
+	}
+	clearedResync := false
+	for _, k := range sink.cleared {
+		if k == "garage_resync_queue" {
+			clearedResync = true
+			break
+		}
+	}
+	if !clearedResync {
+		t.Fatalf("resync_queue_warn=0 should clear stale garage_resync_queue state, cleared=%v", sink.cleared)
 	}
 
 	cfg.Garage.Thresholds.ResyncQueueWarn = 100000
