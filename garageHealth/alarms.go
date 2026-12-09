@@ -35,8 +35,15 @@ var clusterAlarmKeys = []string{
 }
 
 type alarmEvalScope struct {
-	apiFresh     bool
-	bucketsFresh bool
+	apiFresh               bool
+	bucketsFresh           bool
+	cachedAPIUnhealthy     bool
+	cachedBucketsUnhealthy bool
+}
+
+type alarmEvalResult struct {
+	apiUnhealthy     bool
+	bucketsUnhealthy bool
 }
 
 type AlarmSink interface {
@@ -180,7 +187,7 @@ func evaluateAlarms(data *GarageHealthData, cfg GarageConfig, sink AlarmSink) {
 	evaluateAlarmsWithScope(data, cfg, sink, alarmEvalScope{apiFresh: true, bucketsFresh: true})
 }
 
-func evaluateAlarmsWithScope(data *GarageHealthData, cfg GarageConfig, sink AlarmSink, scope alarmEvalScope) {
+func evaluateAlarmsWithScope(data *GarageHealthData, cfg GarageConfig, sink AlarmSink, scope alarmEvalScope) alarmEvalResult {
 	if sink == nil {
 		sink = defaultAlarmSink{}
 	}
@@ -324,21 +331,32 @@ func evaluateAlarmsWithScope(data *GarageHealthData, cfg GarageConfig, sink Alar
 		}
 	}
 
+	var res alarmEvalResult
+
 	// Medium tier alarms only update when fresh API data was fetched (avoiding false recoveries on cache/backpressure).
 	if scope.apiFresh {
-		if evaluateMediumTierAlarms(data, cfg, sink, localDown, localUp, clusterDown, clusterUp) {
+		res.apiUnhealthy = evaluateMediumTierAlarms(data, cfg, sink, localDown, localUp, clusterDown, clusterUp)
+		if res.apiUnhealthy {
 			healthy = false
 		}
+	} else if scope.cachedAPIUnhealthy {
+		res.apiUnhealthy = true
+		healthy = false
 	}
 
 	// Slow tier bucket alarms and Redmine issues only update when the leader freshly fetched ListBucketsInfo.
 	if scope.bucketsFresh && data.IsLeader {
-		if evaluateBucketAlarms(data.Buckets, cfg, clusterLabel, enabled, sink, clusterDown, clusterUp) {
+		res.bucketsUnhealthy = evaluateBucketAlarms(data.Buckets, cfg, clusterLabel, enabled, sink, clusterDown, clusterUp)
+		if res.bucketsUnhealthy {
 			healthy = false
 		}
+	} else if scope.cachedBucketsUnhealthy && data.IsLeader {
+		res.bucketsUnhealthy = true
+		healthy = false
 	}
 
 	data.IsHealthy = healthy
+	return res
 }
 
 func evaluateMediumTierAlarms(
@@ -410,8 +428,13 @@ func evaluateMediumTierAlarms(
 	}
 
 	if !data.IsLeader {
-		for _, key := range clusterAlarmKeys {
-			sink.ClearAlarmState(key)
+		// Only clear cluster alarm state when leadership was actually resolved, not on a transient GetClusterStatus error.
+		canClearCluster := cfg.Garage.ClusterRole == "local" ||
+			(data.Cluster != nil && data.Cluster.Error == "" && len(data.Cluster.Nodes) > 0)
+		if canClearCluster {
+			for _, key := range clusterAlarmKeys {
+				sink.ClearAlarmState(key)
+			}
 		}
 		return hasUnhealthy
 	}

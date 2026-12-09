@@ -36,6 +36,7 @@ type apiCachePayload struct {
 	IsLeader      bool               `json:"is_leader"`
 	IsStandalone  bool               `json:"is_standalone,omitempty"`
 	LeaderNodeID  string             `json:"leader_node_id,omitempty"`
+	Unhealthy     bool               `json:"unhealthy,omitempty"`
 	Cluster       *ClusterStatus     `json:"cluster,omitempty"`
 	BlockErrors   *BlockErrorSummary `json:"block_errors,omitempty"`
 	Workers       *WorkerSummary     `json:"workers,omitempty"`
@@ -44,7 +45,8 @@ type apiCachePayload struct {
 }
 
 type bucketsCachePayload struct {
-	Buckets []BucketSummary `json:"buckets,omitempty"`
+	Buckets   []BucketSummary `json:"buckets,omitempty"`
+	Unhealthy bool            `json:"unhealthy,omitempty"`
 }
 
 func loadCachedJSON[T any](store CacheStore, key string, now time.Time, ignoreExpiry bool) (*T, time.Time, bool) {

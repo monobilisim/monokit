@@ -158,28 +158,43 @@ func collectGarageHealthDataWithDeps(cfg GarageConfig, hostname string, deps col
 	if backpressure {
 		// Skip heavy Admin API calls while Garage is already degraded or under LMDB/tokio pressure.
 		data.APIBackpressure = true
-		applyCachedAPI(deps.cache, data, now, true)
+		if cachedUnhealthy, ok := applyCachedAPI(deps.cache, cfg, data, now, true); ok {
+			scope.cachedAPIUnhealthy = cachedUnhealthy
+		}
 		if data.IsLeader {
-			applyCachedBuckets(deps.cache, data, now, true)
+			if cachedUnhealthy, ok := applyCachedBuckets(deps.cache, data, now, true); ok {
+				scope.cachedBucketsUnhealthy = cachedUnhealthy
+			}
 		}
 	} else {
-		if apiInterval > 0 && applyCachedAPI(deps.cache, data, now, false) {
-			scope.apiFresh = false
+		if apiInterval > 0 {
+			if cachedUnhealthy, ok := applyCachedAPI(deps.cache, cfg, data, now, false); ok {
+				scope.apiFresh = false
+				scope.cachedAPIUnhealthy = cachedUnhealthy
+			} else {
+				apiSucceeded = collectMediumTierAPI(ctx, client, cfg, metricsToken, data)
+				scope.apiFresh = true
+			}
 		} else {
 			apiSucceeded = collectMediumTierAPI(ctx, client, cfg, metricsToken, data)
 			scope.apiFresh = true
 		}
 
 		if data.IsLeader {
-			if bucketInterval > 0 && applyCachedBuckets(deps.cache, data, now, false) {
-				scope.bucketsFresh = false
+			if bucketInterval > 0 {
+				if cachedUnhealthy, ok := applyCachedBuckets(deps.cache, data, now, false); ok {
+					scope.bucketsFresh = false
+					scope.cachedBucketsUnhealthy = cachedUnhealthy
+				} else if collectSlowTierBuckets(ctx, client, cfg, data) {
+					scope.bucketsFresh = true
+				}
 			} else if collectSlowTierBuckets(ctx, client, cfg, data) {
 				scope.bucketsFresh = true
 			}
 		}
 	}
 
-	evaluateAlarmsWithScope(data, cfg, deps.alarmSink, scope)
+	evalRes := evaluateAlarmsWithScope(data, cfg, deps.alarmSink, scope)
 
 	if scope.apiFresh && apiSucceeded {
 		saveCachedJSON(deps.cache, cacheKeyAPI, apiCachePayload{
@@ -189,6 +204,7 @@ func collectGarageHealthDataWithDeps(cfg GarageConfig, hostname string, deps col
 			IsLeader:      data.IsLeader,
 			IsStandalone:  data.IsStandalone,
 			LeaderNodeID:  data.LeaderNodeID,
+			Unhealthy:     evalRes.apiUnhealthy,
 			Cluster:       data.Cluster,
 			BlockErrors:   data.BlockErrors,
 			Workers:       data.Workers,
@@ -198,17 +214,18 @@ func collectGarageHealthDataWithDeps(cfg GarageConfig, hostname string, deps col
 	}
 	if scope.bucketsFresh && data.IsLeader {
 		saveCachedJSON(deps.cache, cacheKeyBuckets, bucketsCachePayload{
-			Buckets: data.Buckets,
+			Buckets:   data.Buckets,
+			Unhealthy: evalRes.bucketsUnhealthy,
 		}, now, bucketInterval)
 	}
 
 	return data
 }
 
-func applyCachedAPI(store CacheStore, data *GarageHealthData, now time.Time, ignoreExpiry bool) bool {
+func applyCachedAPI(store CacheStore, cfg GarageConfig, data *GarageHealthData, now time.Time, ignoreExpiry bool) (bool, bool) {
 	cached, cachedAt, ok := loadCachedJSON[apiCachePayload](store, cacheKeyAPI, now, ignoreExpiry)
 	if !ok {
-		return false
+		return false, false
 	}
 	data.NodeID = cached.NodeID
 	data.GarageVersion = cached.GarageVersion
@@ -218,6 +235,17 @@ func applyCachedAPI(store CacheStore, data *GarageHealthData, now time.Time, ign
 	data.IsLeader = cached.IsLeader
 	data.IsStandalone = cached.IsStandalone
 	data.LeaderNodeID = cached.LeaderNodeID
+	switch cfg.Garage.ClusterRole {
+	case "local":
+		data.IsLeader = false
+		data.LeaderNodeID = ""
+	case "leader":
+		data.IsLeader = true
+		data.LeaderNodeID = data.NodeID
+	}
+	if data.ClusterName == "" {
+		_, data.ClusterName = resolveClusterAlarmTarget(cfg, data)
+	}
 	data.Cluster = cached.Cluster
 	data.BlockErrors = cached.BlockErrors
 	data.Workers = cached.Workers
@@ -225,25 +253,27 @@ func applyCachedAPI(store CacheStore, data *GarageHealthData, now time.Time, ign
 	data.Metrics = cached.Metrics
 	data.APICached = true
 	data.APICachedAt = &cachedAt
-	return true
+	return cached.Unhealthy, true
 }
 
-func applyCachedBuckets(store CacheStore, data *GarageHealthData, now time.Time, ignoreExpiry bool) bool {
+func applyCachedBuckets(store CacheStore, data *GarageHealthData, now time.Time, ignoreExpiry bool) (bool, bool) {
 	cached, cachedAt, ok := loadCachedJSON[bucketsCachePayload](store, cacheKeyBuckets, now, ignoreExpiry)
 	if !ok {
-		return false
+		return false, false
 	}
 	data.Buckets = cached.Buckets
 	data.BucketsCached = true
 	data.BucketsCachedAt = &cachedAt
-	return true
+	return cached.Unhealthy, true
 }
 
 func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageConfig, metricsToken string, data *GarageHealthData) bool {
-	coreOK := false
+	nodeInfoOK := false
+	statusOK := false
+	healthOK := false
 
 	if nodeInfo, err := client.GetNodeInfo(ctx); err == nil {
-		coreOK = true
+		nodeInfoOK = true
 		data.NodeID = nodeInfo.NodeID
 		data.GarageVersion = nodeInfo.GarageVersion
 		if data.DBEngine == "" && nodeInfo.DBEngine != "" {
@@ -335,7 +365,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 
 	var rawNodes []NodeResp
 	if statusResp, err := client.GetClusterStatus(ctx); err == nil {
-		coreOK = true
+		statusOK = true
 		cluster.LayoutVersion = statusResp.LayoutVersion
 		rawNodes = statusResp.Nodes
 		versionSet := make(map[string]struct{})
@@ -372,7 +402,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 	}
 
 	if healthResp, err := client.GetClusterHealth(ctx); err == nil {
-		coreOK = true
+		healthOK = true
 		cluster.Health = &ClusterHealthSummary{
 			Status:           healthResp.Status,
 			KnownNodes:       healthResp.KnownNodes,
@@ -410,7 +440,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 		}
 	}
 
-	return coreOK
+	return nodeInfoOK && statusOK && healthOK
 }
 
 func collectSlowTierBuckets(ctx context.Context, client *AdminClient, cfg GarageConfig, data *GarageHealthData) bool {

@@ -144,6 +144,9 @@ func TestTieredCachingTTLAndAlarmStability(t *testing.T) {
 	if !d2.APICached || !d2.BucketsCached {
 		t.Fatalf("run 2 should use both caches: apiCached=%v bucketsCached=%v", d2.APICached, d2.BucketsCached)
 	}
+	if d1.IsHealthy || d2.IsHealthy {
+		t.Fatalf("unhealthy bucket (95%%) must keep IsHealthy=false across cached runs: d1=%v d2=%v", d1.IsHealthy, d2.IsHealthy)
+	}
 	mu.Lock()
 	if (*hitsPtr)["/health"] != 2 || (*hitsPtr)["/v2/GetClusterStatus"] != 1 || (*hitsPtr)["/v2/ListBucketsInfo"] != 1 {
 		t.Fatalf("run 2 should only hit /health, got hits=%+v", *hitsPtr)
@@ -366,4 +369,106 @@ func TestBackpressureOnHealthFailureAndHighLatency(t *testing.T) {
 			t.Errorf("expected backpressure notice in CLI output:\n%s", rendered)
 		}
 	})
+}
+
+func TestTransientClusterStatusErrorDoesNotClearLeaderOrCacheError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/GetNodeInfo":
+			w.Write([]byte(`{"success":{"node-a":{"nodeId":"node-a","garageVersion":"v2.6.0","dbEngine":"lmdb","hostname":"host-a"}},"error":{}}`))
+		case "/v2/GetClusterHealth":
+			w.Write([]byte(`{"status":"healthy","knownNodes":2,"connectedNodes":2,"storageNodes":2,"storageNodesUp":2,"partitions":256,"partitionsQuorum":256,"partitionsAllOk":256}`))
+		case "/v2/GetClusterStatus":
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte("transient cluster status error"))
+		case "/v2/ListBlockErrors":
+			w.Write([]byte(`{"success":{"node-a":[]},"error":{}}`))
+		case "/v2/GetNodeStatistics":
+			w.Write([]byte(`{"success":{"node-a":{"freeform":"","blockManagerStats":{"rcEntries":1,"resyncQueueLen":0,"resyncErrors":0},"tableStats":[]}},"error":{}}`))
+		case "/v2/ListWorkers":
+			w.Write([]byte(`{"success":{"node-a":[]},"error":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := defaultGarageConfig()
+	cfg.Garage.AdminURL = srv.URL
+	cfg.Garage.AdminToken = "tok"
+	cfg.Alarm.Enabled = boolPtr(true)
+
+	cache := newMemCacheStore()
+	sink := newFakeAlarmSink()
+	deps := collectorDeps{
+		serviceActive: func(string) bool { return true },
+		diskProbe:     defaultDiskProbe,
+		readLMDB:      ReadLMDBStats,
+		countRPC: func(port, warn int) RPCConnStatus {
+			return RPCConnStatus{Port: port, Established: 4, WarnThreshold: warn}
+		},
+		alarmSink: sink,
+		cache:     cache,
+		now:       time.Now,
+	}
+
+	collectGarageHealthDataWithDeps(cfg, "host-a", deps)
+
+	if len(sink.cleared) != 0 {
+		t.Fatalf("transient GetClusterStatus failure must not clear cluster alarm state, cleared=%v", sink.cleared)
+	}
+	if _, _, _, found, _ := cache.Get(cacheKeyAPI); found {
+		t.Fatal("failed GetClusterStatus response must not be cached in health.db")
+	}
+}
+
+func TestClusterRoleOverrideAppliesOnCachedAPI(t *testing.T) {
+	srv, hitsPtr, mu := newMockGarageServer(t, "node-a", http.StatusOK, 0)
+	defer srv.Close()
+
+	cfg := defaultGarageConfig()
+	cfg.Garage.AdminURL = srv.URL
+	cfg.Garage.AdminToken = "tok"
+	cfg.Garage.APICheckIntervalMinutes = intPtr(5)
+	cfg.Garage.BucketCheckIntervalMinutes = intPtr(0)
+	cfg.Alarm.Enabled = boolPtr(false)
+
+	cache := newMemCacheStore()
+	currentTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	deps := collectorDeps{
+		serviceActive: func(string) bool { return true },
+		diskProbe:     defaultDiskProbe,
+		readLMDB:      ReadLMDBStats,
+		countRPC: func(port, warn int) RPCConnStatus {
+			return RPCConnStatus{Port: port, Established: 4, WarnThreshold: warn}
+		},
+		alarmSink: newFakeAlarmSink(),
+		cache:     cache,
+		now:       func() time.Time { return currentTime },
+	}
+
+	// First run caches IsLeader=true for node-a.
+	d1 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
+	if !d1.IsLeader {
+		t.Fatal("run 1 should elect node-a as leader")
+	}
+
+	// Switch config to local while API cache is still warm: must override IsLeader=false and skip ListBucketsInfo.
+	currentTime = currentTime.Add(1 * time.Minute)
+	cfg.Garage.ClusterRole = "local"
+	d2 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
+	if !d2.APICached {
+		t.Fatal("run 2 should hit warm API cache")
+	}
+	if d2.IsLeader {
+		t.Fatal("cluster_role=local must override cached IsLeader=true")
+	}
+	mu.Lock()
+	bktHits := (*hitsPtr)["/v2/ListBucketsInfo"]
+	mu.Unlock()
+	if bktHits != 1 {
+		t.Errorf("cluster_role=local should skip ListBucketsInfo on run 2, got %d total hits", bktHits)
+	}
 }

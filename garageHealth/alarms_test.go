@@ -317,6 +317,10 @@ func TestFollowerClearsClusterAlarmsAndSkipsRedmine(t *testing.T) {
 		IsLeader:  false,
 		Cluster: &ClusterStatus{
 			Health: &ClusterHealthSummary{Status: "unavailable", Partitions: 256, PartitionsQuorum: 100, StorageNodes: 4, StorageNodesUp: 2},
+			Nodes: []NodeSummary{
+				{ID: "node-a", IsUp: true},
+				{ID: "node-b", IsUp: true},
+			},
 		},
 		Buckets: []BucketSummary{
 			{Name: "hot-bkt", ID: "id1", Bytes: 950, MaxSize: u64Ptr(1000), SizePct: 95},
