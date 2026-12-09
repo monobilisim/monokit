@@ -56,6 +56,7 @@ func collectGarageHealthDataWithDeps(cfg GarageConfig, hostname string, deps col
 	data := &GarageHealthData{
 		Version:     pluginVersion,
 		LastChecked: now.Format("2006-01-02 15:04:05"),
+		checkedAt:   now,
 		Hostname:    hostname,
 		ClusterName: cfg.Garage.ClusterName,
 		ClusterRole: cfg.Garage.ClusterRole,
@@ -271,6 +272,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 	nodeInfoOK := false
 	statusOK := false
 	healthOK := false
+	var coreErrors []string
 
 	if nodeInfo, err := client.GetNodeInfo(ctx); err == nil {
 		nodeInfoOK = true
@@ -281,6 +283,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 		}
 	} else {
 		log.Error().Err(err).Str("component", "garageHealth").Msg("GetNodeInfo failed")
+		coreErrors = append(coreErrors, "GetNodeInfo: "+err.Error())
 	}
 
 	if blockErrs, err := client.ListBlockErrors(ctx); err == nil {
@@ -407,6 +410,7 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 		cluster.VersionMismatch = len(cluster.Versions) > 1
 	} else {
 		cluster.Error = err.Error()
+		coreErrors = append(coreErrors, "GetClusterStatus: "+err.Error())
 	}
 
 	if healthResp, err := client.GetClusterHealth(ctx); err == nil {
@@ -421,6 +425,12 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 			PartitionsQuorum: healthResp.PartitionsQuorum,
 			PartitionsAllOk:  healthResp.PartitionsAllOk,
 		}
+	} else {
+		coreErrors = append(coreErrors, "GetClusterHealth: "+err.Error())
+	}
+
+	if len(coreErrors) > 0 {
+		data.AdminAPIError = strings.Join(coreErrors, "; ")
 	}
 
 	data.IsLeader, data.IsStandalone, data.LeaderNodeID = electLeader(cfg.Garage.ClusterRole, data.NodeID, rawNodes)

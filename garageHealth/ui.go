@@ -10,18 +10,21 @@ import (
 	"github.com/monobilisim/monokit/common"
 )
 
-func formatCacheSuffix(cached bool, cachedAt *time.Time, lastChecked string) string {
+func formatCacheSuffix(cached bool, cachedAt *time.Time, checkedAt time.Time) string {
 	if !cached {
 		return ""
 	}
 	if cachedAt == nil || cachedAt.IsZero() {
 		return " (cached)"
 	}
-	now := time.Now().In(cachedAt.Location())
-	if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", lastChecked, cachedAt.Location()); err == nil {
-		now = parsed
+	now := checkedAt
+	if now.IsZero() {
+		now = time.Now()
 	}
 	age := now.Sub(*cachedAt)
+	if age < 0 {
+		age = 0
+	}
 	if age < time.Minute {
 		return " (cached <1m ago)"
 	}
@@ -49,6 +52,9 @@ func (g *GarageHealthData) RenderCompact() string {
 
 	if g.APIBackpressure {
 		sb.WriteString(common.SimpleStatusListItem("Admin API", "skipped (backpressure)", false))
+		sb.WriteString("\n")
+	} else if g.AdminAPIError != "" {
+		sb.WriteString(common.SimpleStatusListItem("Admin API", g.AdminAPIError, false))
 		sb.WriteString("\n")
 	}
 
@@ -106,55 +112,61 @@ func (g *GarageHealthData) RenderCompact() string {
 		}
 	}
 
-	apiSuffix := formatCacheSuffix(g.APICached, g.APICachedAt, g.LastChecked)
+	apiSuffix := formatCacheSuffix(g.APICached, g.APICachedAt, g.checkedAt)
 
-	if g.Cluster != nil && g.Cluster.Health != nil {
-		ch := g.Cluster.Health
+	if g.Cluster != nil && (g.Cluster.Health != nil || g.Cluster.Error != "") {
 		sb.WriteString("\n")
 		sb.WriteString(common.SectionTitle("Cluster Health" + apiSuffix))
 		sb.WriteString("\n")
-		sb.WriteString(common.SimpleStatusListItem("Status", ch.Status, ch.Status == "healthy"))
-		sb.WriteString("\n")
-		sb.WriteString(common.SimpleStatusListItem("Storage Nodes", fmt.Sprintf("%d / %d up (connected %d/%d)", ch.StorageNodesUp, ch.StorageNodes, ch.ConnectedNodes, ch.KnownNodes), ch.StorageNodesUp == ch.StorageNodes))
-		sb.WriteString("\n")
-		sb.WriteString(common.SimpleStatusListItem("Partitions", fmt.Sprintf("quorum %d/%d, allOk %d/%d", ch.PartitionsQuorum, ch.Partitions, ch.PartitionsAllOk, ch.Partitions), ch.PartitionsQuorum == ch.Partitions && ch.PartitionsAllOk == ch.Partitions))
-		sb.WriteString("\n")
-		layoutOK := g.Cluster.StagedChanges == 0 && (g.Cluster.MinAck == 0 || g.Cluster.MinAck >= g.Cluster.LayoutVersion) && g.Cluster.DrainingVersions == 0
-		sb.WriteString(common.SimpleStatusListItem("Layout", fmt.Sprintf("v%d (minAck v%d, staged %d, draining %d)", g.Cluster.LayoutVersion, g.Cluster.MinAck, g.Cluster.StagedChanges, g.Cluster.DrainingVersions), layoutOK))
-		sb.WriteString("\n")
-
-		for _, n := range g.Cluster.Nodes {
-			name := n.Hostname
-			if name == "" {
-				name = shortNodeID(n.ID)
-			}
-			state := "up"
-			if !n.IsUp {
-				state = "down"
-			} else if n.Draining {
-				state = "draining"
-			}
-			var details []string
-			if n.GarageVersion != "" {
-				details = append(details, n.GarageVersion)
-			}
-			if n.DataUsedPct != nil {
-				details = append(details, fmt.Sprintf("data %.1f%%", *n.DataUsedPct))
-			}
-			if n.MetaUsedPct != nil {
-				details = append(details, fmt.Sprintf("meta %.1f%%", *n.MetaUsedPct))
-			}
-			val := state
-			if len(details) > 0 {
-				val = fmt.Sprintf("%s (%s)", state, strings.Join(details, ", "))
-			}
-			sb.WriteString(common.SimpleStatusListItem("  Node "+name, val, n.IsUp && !n.Draining))
+		if g.Cluster.Error != "" {
+			sb.WriteString(common.SimpleStatusListItem("Cluster Status", g.Cluster.Error, false))
 			sb.WriteString("\n")
+		}
+		if g.Cluster.Health != nil {
+			ch := g.Cluster.Health
+			sb.WriteString(common.SimpleStatusListItem("Status", ch.Status, ch.Status == "healthy"))
+			sb.WriteString("\n")
+			sb.WriteString(common.SimpleStatusListItem("Storage Nodes", fmt.Sprintf("%d / %d up (connected %d/%d)", ch.StorageNodesUp, ch.StorageNodes, ch.ConnectedNodes, ch.KnownNodes), ch.StorageNodesUp == ch.StorageNodes))
+			sb.WriteString("\n")
+			sb.WriteString(common.SimpleStatusListItem("Partitions", fmt.Sprintf("quorum %d/%d, allOk %d/%d", ch.PartitionsQuorum, ch.Partitions, ch.PartitionsAllOk, ch.Partitions), ch.PartitionsQuorum == ch.Partitions && ch.PartitionsAllOk == ch.Partitions))
+			sb.WriteString("\n")
+			layoutOK := g.Cluster.StagedChanges == 0 && (g.Cluster.MinAck == 0 || g.Cluster.MinAck >= g.Cluster.LayoutVersion) && g.Cluster.DrainingVersions == 0
+			sb.WriteString(common.SimpleStatusListItem("Layout", fmt.Sprintf("v%d (minAck v%d, staged %d, draining %d)", g.Cluster.LayoutVersion, g.Cluster.MinAck, g.Cluster.StagedChanges, g.Cluster.DrainingVersions), layoutOK))
+			sb.WriteString("\n")
+
+			for _, n := range g.Cluster.Nodes {
+				name := n.Hostname
+				if name == "" {
+					name = shortNodeID(n.ID)
+				}
+				state := "up"
+				if !n.IsUp {
+					state = "down"
+				} else if n.Draining {
+					state = "draining"
+				}
+				var details []string
+				if n.GarageVersion != "" {
+					details = append(details, n.GarageVersion)
+				}
+				if n.DataUsedPct != nil {
+					details = append(details, fmt.Sprintf("data %.1f%%", *n.DataUsedPct))
+				}
+				if n.MetaUsedPct != nil {
+					details = append(details, fmt.Sprintf("meta %.1f%%", *n.MetaUsedPct))
+				}
+				val := state
+				if len(details) > 0 {
+					val = fmt.Sprintf("%s (%s)", state, strings.Join(details, ", "))
+				}
+				sb.WriteString(common.SimpleStatusListItem("  Node "+name, val, n.IsUp && !n.Draining))
+				sb.WriteString("\n")
+			}
 		}
 	}
 
 	if len(g.Buckets) > 0 {
-		bucketSuffix := formatCacheSuffix(g.BucketsCached, g.BucketsCachedAt, g.LastChecked)
+		bucketSuffix := formatCacheSuffix(g.BucketsCached, g.BucketsCachedAt, g.checkedAt)
 		sb.WriteString("\n")
 		sb.WriteString(common.SectionTitle(fmt.Sprintf("Buckets (%d)%s", len(g.Buckets), bucketSuffix)))
 		sb.WriteString("\n")
@@ -164,6 +176,9 @@ func (g *GarageHealthData) RenderCompact() string {
 				quotaInfo = fmt.Sprintf("%s / %s (%.1f%%)", common.ConvertBytes(b.Bytes), common.ConvertBytes(*b.MaxSize), b.SizePct)
 			}
 			extra := fmt.Sprintf("%d objs", b.Objects)
+			if b.MaxObjects != nil && *b.MaxObjects > 0 {
+				extra = fmt.Sprintf("%d / %d objs (%.1f%%)", b.Objects, *b.MaxObjects, b.ObjectsPct)
+			}
 			if b.UnfinishedMultipartBytes > 0 {
 				extra += fmt.Sprintf(", mpu %s", common.ConvertBytes(b.UnfinishedMultipartBytes))
 			}
@@ -187,20 +202,29 @@ func (g *GarageHealthData) RenderCompact() string {
 			}
 			sb.WriteString("\n")
 		}
-		if g.NodeStats != nil && g.NodeStats.Error == "" {
-			sb.WriteString(common.SimpleStatusListItem("Resync / GC", fmt.Sprintf("resync %d (errs %d), gc %d, merkle %d", g.NodeStats.ResyncQueueLen, g.NodeStats.ResyncErrors, g.NodeStats.GCQueueLen, g.NodeStats.MerkleQueueLen), true))
+		if g.NodeStats != nil {
+			if g.NodeStats.Error != "" {
+				sb.WriteString(common.SimpleStatusListItem("Resync / GC", g.NodeStats.Error, false))
+			} else {
+				sb.WriteString(common.SimpleStatusListItem("Resync / GC", fmt.Sprintf("resync %d (errs %d), gc %d, merkle %d", g.NodeStats.ResyncQueueLen, g.NodeStats.ResyncErrors, g.NodeStats.GCQueueLen, g.NodeStats.MerkleQueueLen), true))
+			}
 			sb.WriteString("\n")
 		}
-		if g.Workers != nil && g.Workers.Error == "" {
-			sb.WriteString(common.SimpleStatusListItem("Workers", fmt.Sprintf("%d total, %d busy, %d with errors", g.Workers.Total, g.Workers.Busy, len(g.Workers.ErrorWorkers)), len(g.Workers.ErrorWorkers) == 0))
-			sb.WriteString("\n")
-			if g.Workers.Scrub != nil {
-				scrubVal := fmt.Sprintf("%s (persistentErrors %d)", g.Workers.Scrub.State, g.Workers.Scrub.PersistentErrors)
-				if g.Workers.Scrub.Progress != "" {
-					scrubVal += " " + g.Workers.Scrub.Progress
-				}
-				sb.WriteString(common.SimpleStatusListItem("Scrub Worker", scrubVal, g.Workers.Scrub.PersistentErrors == 0))
+		if g.Workers != nil {
+			if g.Workers.Error != "" {
+				sb.WriteString(common.SimpleStatusListItem("Workers", g.Workers.Error, false))
 				sb.WriteString("\n")
+			} else {
+				sb.WriteString(common.SimpleStatusListItem("Workers", fmt.Sprintf("%d total, %d busy, %d with errors", g.Workers.Total, g.Workers.Busy, len(g.Workers.ErrorWorkers)), len(g.Workers.ErrorWorkers) == 0))
+				sb.WriteString("\n")
+				if g.Workers.Scrub != nil {
+					scrubVal := fmt.Sprintf("%s (persistentErrors %d)", g.Workers.Scrub.State, g.Workers.Scrub.PersistentErrors)
+					if g.Workers.Scrub.Progress != "" {
+						scrubVal += " " + g.Workers.Scrub.Progress
+					}
+					sb.WriteString(common.SimpleStatusListItem("Scrub Worker", scrubVal, g.Workers.Scrub.PersistentErrors == 0))
+					sb.WriteString("\n")
+				}
 			}
 		}
 		if g.Metrics != nil && g.Metrics.Available {
@@ -221,6 +245,9 @@ func (g *GarageHealthData) RenderAll() string {
 }
 
 func RenderGarageHealthCLI(healthData *GarageHealthData, monokitVersion string) string {
+	if healthData == nil {
+		return ""
+	}
 	ver := monokitVersion
 	if ver == "" {
 		ver = healthData.Version

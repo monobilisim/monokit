@@ -12,7 +12,6 @@ func (p *GarageHealthProvider) Name() string {
 
 func (p *GarageHealthProvider) Collect(hostname string) (interface{}, error) {
 	cfg := loadGarageConfigOrDefault()
-	GarageHealthConfig = cfg
 	return CollectGarageHealthData(cfg, hostname), nil
 }
 
@@ -63,17 +62,17 @@ type AlarmSection struct {
 	UpInterval *float64 `mapstructure:"up_interval" yaml:"up_interval"`
 }
 
-var GarageHealthConfig GarageConfig
-
 type GarageHealthData struct {
 	Version         string             `json:"version"`
 	LastChecked     string             `json:"last_checked"`
+	checkedAt       time.Time          `json:"-"`
 	Hostname        string             `json:"hostname"`
 	NodeID          string             `json:"node_id,omitempty"`
 	GarageVersion   string             `json:"garage_version,omitempty"`
 	DBEngine        string             `json:"db_engine,omitempty"`
 	ConfigPath      string             `json:"config_path,omitempty"`
 	AdminURL        string             `json:"admin_url,omitempty"`
+	AdminAPIError   string             `json:"admin_api_error,omitempty"`
 	ClusterName     string             `json:"cluster_name"`
 	ClusterRole     string             `json:"cluster_role"`
 	IsLeader        bool               `json:"is_leader"`

@@ -107,6 +107,15 @@ func (f *fakeAlarmSink) findDown(service string) (alarmCall, bool) {
 	return alarmCall{}, false
 }
 
+func (f *fakeAlarmSink) findUp(service string) (alarmCall, bool) {
+	for _, c := range f.ups {
+		if c.service == service {
+			return c, true
+		}
+	}
+	return alarmCall{}, false
+}
+
 func boolPtr(b bool) *bool    { return &b }
 func u64Ptr(v uint64) *uint64 { return &v }
 
@@ -214,7 +223,6 @@ func TestStandaloneSingleNodeZeroConfig(t *testing.T) {
 	if !ok {
 		t.Fatal("expected garage_buckets alarm for 92% full bucket")
 	}
-	// Empty identifier means AlarmCheckDownWithInterval uses the host's own Config.Identifier, not "garage-cluster".
 	if bktAlarm.identifier != "" {
 		t.Errorf("standalone alarm identifier = %q, want empty (host identifier)", bktAlarm.identifier)
 	}
@@ -222,7 +230,6 @@ func TestStandaloneSingleNodeZeroConfig(t *testing.T) {
 		t.Errorf("standalone Redmine subject = %q, want host label customer-s3-01", subj)
 	}
 
-	// Verify explicit cluster_name override still takes precedence on standalone.
 	cfgOverride := cfg
 	cfgOverride.Garage.ClusterName = "custom-s3"
 	id, label := resolveClusterAlarmTarget(cfgOverride, data)
@@ -230,7 +237,6 @@ func TestStandaloneSingleNodeZeroConfig(t *testing.T) {
 		t.Errorf("standalone explicit cluster_name: got (%q, %q), want (custom-s3, custom-s3)", id, label)
 	}
 
-	// Verify multi-node with empty cluster_name defaults to "garage-cluster".
 	multiData := &GarageHealthData{Hostname: "pve91.ist1", IsStandalone: false}
 	id, label = resolveClusterAlarmTarget(cfg, multiData)
 	if id != "garage-cluster" || label != "garage-cluster" {
@@ -290,7 +296,6 @@ func TestBucketQuotaPerBucketRedmineAndTrackedCleanup(t *testing.T) {
 		t.Fatal("expected garage_multipart_uploads alarm")
 	}
 
-	// Empty bucket list must NOT close active Redmine issues.
 	sink2 := newFakeAlarmSink()
 	sink2.issues["garage_bucket_hot-bkt"] = "101"
 	emptyData := &GarageHealthData{
@@ -376,7 +381,7 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 	if c, ok := sink.findDown("garage_lmdb_map"); !ok || !strings.Contains(c.message, "[CRITICAL]") {
 		t.Errorf("expected CRITICAL map alarm, got %+v, ok=%v", c, ok)
 	}
-	if c, ok := sink.findDown("garage_disk_mnt-garage-disk1"); !ok || !c.noInterval {
+	if c, ok := sink.findDown("garage_disk_data_mnt-garage-disk1"); !ok || !c.noInterval {
 		t.Errorf("expected immediate (noInterval) disk EIO alarm, got %+v, ok=%v", c, ok)
 	}
 	if _, ok := sink.findDown("garage_block_errors_ref"); !ok {
@@ -540,5 +545,139 @@ func TestPeerNullFieldsVersionAndUI(t *testing.T) {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("CLI output missing %q:\n%s", want, rendered)
 		}
+	}
+}
+
+func TestAdminAPIFailureAlarmAndUIErrors(t *testing.T) {
+	failAuth := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if failAuth {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte("invalid admin token"))
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/GetNodeInfo":
+			w.Write([]byte(`{"success":{"solo-1":{"nodeId":"solo-1","garageVersion":"v2.6.0","dbEngine":"lmdb","hostname":"host-1"}},"error":{}}`))
+		case "/v2/GetClusterHealth":
+			w.Write([]byte(`{"status":"healthy","knownNodes":1,"connectedNodes":1,"storageNodes":1,"storageNodesUp":1,"partitions":256,"partitionsQuorum":256,"partitionsAllOk":256}`))
+		case "/v2/GetClusterStatus":
+			w.Write([]byte(`{"layoutVersion":1,"nodes":[{"id":"solo-1","hostname":"host-1","garageVersion":"v2.6.0","isUp":true,"draining":false}]}`))
+		case "/v2/GetClusterLayout":
+			w.Write([]byte(`{"version":1,"stagedRoleChanges":[]}`))
+		case "/v2/GetClusterLayoutHistory":
+			w.Write([]byte(`{"currentVersion":1,"minAck":1,"versions":[{"version":1,"status":"Current","storageNodes":1,"gatewayNodes":0}]}`))
+		case "/v2/ListBucketsInfo":
+			w.Write([]byte(`[]`))
+		case "/v2/ListBlockErrors":
+			w.Write([]byte(`{"success":{"solo-1":[]},"error":{}}`))
+		case "/v2/GetNodeStatistics":
+			w.Write([]byte(`{"success":{"solo-1":{"freeform":"","blockManagerStats":{"rcEntries":1,"resyncQueueLen":0,"resyncErrors":0},"tableStats":[]}},"error":{}}`))
+		case "/v2/ListWorkers":
+			w.Write([]byte(`{"success":{"solo-1":[]},"error":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := defaultGarageConfig()
+	cfg.Garage.AdminURL = srv.URL
+	cfg.Garage.AdminToken = "bad-tok"
+	cfg.Alarm.Enabled = boolPtr(true)
+
+	sink := newFakeAlarmSink()
+	deps := collectorDeps{
+		serviceActive: func(string) bool { return true },
+		diskProbe:     defaultDiskProbe,
+		readLMDB:      ReadLMDBStats,
+		countRPC: func(port, warn int) RPCConnStatus {
+			return RPCConnStatus{Port: port, Established: 0, WarnThreshold: warn}
+		},
+		alarmSink: sink,
+		cache:     newMemCacheStore(),
+	}
+
+	d1 := collectGarageHealthDataWithDeps(cfg, "host-1", deps)
+	if d1.IsHealthy {
+		t.Fatal("expected IsHealthy=false when core Admin API endpoints fail")
+	}
+	if d1.AdminAPIError == "" {
+		t.Fatal("expected AdminAPIError populated")
+	}
+	if _, ok := sink.findDown("garage_admin_api"); !ok {
+		t.Fatal("expected garage_admin_api alarm on 403")
+	}
+
+	rendered := RenderGarageHealthCLI(d1, "1.0.0")
+	for _, want := range []string{"Admin API", "Cluster Status", "Resync / GC", "Workers", "invalid admin token"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("CLI output missing error section %q:\n%s", want, rendered)
+		}
+	}
+
+	failAuth = false
+	sink.downs = nil
+	sink.ups = nil
+	d2 := collectGarageHealthDataWithDeps(cfg, "host-1", deps)
+	if !d2.IsHealthy {
+		t.Fatalf("expected IsHealthy=true after recovery, downs=%+v", sink.downs)
+	}
+	if _, ok := sink.findUp("garage_admin_api"); !ok {
+		t.Fatal("expected garage_admin_api recovery alarm")
+	}
+}
+
+func TestSharedPathMetadataAndDataDiskKeys(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+
+	data := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Disks: []DiskStatus{
+			{Role: "metadata", Path: "/var/lib/garage", Accessible: true, UsedPct: 82.0, TotalBytes: 1000, UsedBytes: 820, AvailBytes: 180},
+			{Role: "data", Path: "/var/lib/garage", Accessible: true, UsedPct: 82.0, TotalBytes: 1000, UsedBytes: 820, AvailBytes: 180},
+		},
+	}
+
+	evaluateAlarms(data, cfg, sink)
+
+	if _, ok := sink.findDown("garage_disk_metadata_var-lib-garage"); !ok {
+		t.Fatal("metadata disk at 82% (>=80%) should alarm under metadata-scoped key")
+	}
+	if _, ok := sink.findDown("garage_disk_data_var-lib-garage"); ok {
+		t.Fatal("data disk at 82% (<85%) should not alarm")
+	}
+	if _, ok := sink.findUp("garage_disk_data_var-lib-garage"); !ok {
+		t.Fatal("data disk at 82% should emit up under data-scoped key")
+	}
+	if !sink.state["disk:metadata:/var/lib/garage"] || sink.state["disk:data:/var/lib/garage"] {
+		t.Errorf("unexpected hysteresis state keys: %+v", sink.state)
+	}
+}
+
+func TestRenderCLIHandlesNilAndObjectsQuota(t *testing.T) {
+	if got := RenderGarageHealthCLI(nil, "1.0.0"); got != "" {
+		t.Fatalf("RenderGarageHealthCLI(nil) = %q, want empty", got)
+	}
+
+	data := &GarageHealthData{
+		Version:     "1.0.0",
+		LastChecked: "2026-12-09 12:00:00",
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Buckets: []BucketSummary{
+			{Name: "obj-capped", Bytes: 1024, Objects: 850, MaxObjects: u64Ptr(1000), ObjectsPct: 85.0},
+		},
+	}
+	out := RenderGarageHealthCLI(data, "1.0.0")
+	if !strings.Contains(out, "850 / 1000 objs (85.0%)") {
+		t.Errorf("expected object quota percentage in CLI output:\n%s", out)
 	}
 }

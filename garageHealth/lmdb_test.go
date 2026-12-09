@@ -42,7 +42,6 @@ func writeTestMDB(t *testing.T, page0, page1 []byte) string {
 func TestReadLMDBStatsSelectsHigherTxnID(t *testing.T) {
 	const oneGiB = uint64(1024 * 1024 * 1024)
 	p0 := buildLMDBMetaPage(lmdbMagic, 1, oneGiB, 4096, 10, 100, 5, 50, 1000, 42)
-	// Page 1 has higher txnid (43) and 1536 freelist pages = 6 MiB, lastPg = 209715 (~80% of 1 GiB).
 	p1 := buildLMDBMetaPage(lmdbMagic, 1, oneGiB, 4096, 36, 1400, 100, 800, 209715, 43)
 
 	metaDir := writeTestMDB(t, p0, p1)

@@ -10,7 +10,6 @@ import (
 
 func TestCountRPCEstablishedFromProcNetFiles(t *testing.T) {
 	dir := t.TempDir()
-	// Port 3901 = 0x0F3D. State 01 = ESTABLISHED, 0A = LISTEN, 06 = TIME_WAIT.
 	tcp4 := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:0F3D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001
    1: 0A000001:0F3D 0A000002:C350 01 00000000:00000000 00:00000000 00000000     0        0 1002

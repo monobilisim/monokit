@@ -122,7 +122,6 @@ func TestTieredCachingTTLAndAlarmStability(t *testing.T) {
 		now:       func() time.Time { return currentTime },
 	}
 
-	// Run 1 at t=0: both medium and slow tiers run fresh.
 	d1 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
 	if d1.APICached || d1.BucketsCached {
 		t.Fatalf("run 1 should not be cached: apiCached=%v bucketsCached=%v", d1.APICached, d1.BucketsCached)
@@ -136,7 +135,6 @@ func TestTieredCachingTTLAndAlarmStability(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Run 2 at t+2m: both medium and slow tiers served from cache; zero /v2/* calls, no alarm churn.
 	currentTime = currentTime.Add(2 * time.Minute)
 	sink.downs = nil
 	sink.ups = nil
@@ -163,7 +161,6 @@ func TestTieredCachingTTLAndAlarmStability(t *testing.T) {
 		t.Errorf("expected '(cached 2m ago)' in CLI output:\n%s", rendered)
 	}
 
-	// Run 3 at t+6m: medium tier expires and refreshes; slow tier (15m) stays cached.
 	currentTime = currentTime.Add(4 * time.Minute)
 	d3 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
 	if d3.APICached {
@@ -178,7 +175,6 @@ func TestTieredCachingTTLAndAlarmStability(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Run 4 at t+16m: both medium and slow tiers refresh.
 	currentTime = currentTime.Add(10 * time.Minute)
 	d4 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
 	if d4.APICached || d4.BucketsCached {
@@ -225,7 +221,6 @@ func TestZeroIntervalDisablesCaching(t *testing.T) {
 }
 
 func TestNonLeaderSkipsLayoutAndListBucketsInfo(t *testing.T) {
-	// node-b is follower because node-a is up and sorts before node-b.
 	srv, hitsPtr, mu := newMockGarageServer(t, "node-b", http.StatusOK, 0)
 	defer srv.Close()
 
@@ -449,13 +444,11 @@ func TestClusterRoleOverrideAppliesOnCachedAPI(t *testing.T) {
 		now:       func() time.Time { return currentTime },
 	}
 
-	// First run caches IsLeader=true for node-a.
 	d1 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
 	if !d1.IsLeader {
 		t.Fatal("run 1 should elect node-a as leader")
 	}
 
-	// Switch config to local while API cache is still warm: must override IsLeader=false and skip ListBucketsInfo.
 	currentTime = currentTime.Add(1 * time.Minute)
 	cfg.Garage.ClusterRole = "local"
 	d2 := collectGarageHealthDataWithDeps(cfg, "host-a", deps)
@@ -470,5 +463,16 @@ func TestClusterRoleOverrideAppliesOnCachedAPI(t *testing.T) {
 	mu.Unlock()
 	if bktHits != 1 {
 		t.Errorf("cluster_role=local should skip ListBucketsInfo on run 2, got %d total hits", bktHits)
+	}
+}
+
+func TestCacheAgeAcrossUTCSQLiteAndLocalTZ(t *testing.T) {
+	ist := time.FixedZone("Europe/Istanbul", 3*3600)
+	cachedAtUTC := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
+	checkedAtIST := time.Date(2026, 12, 9, 14, 2, 0, 0, ist)
+
+	got := formatCacheSuffix(true, &cachedAtUTC, checkedAtIST)
+	if got != " (cached 2m ago)" {
+		t.Fatalf("formatCacheSuffix(UTC vs UTC+3) = %q, want ' (cached 2m ago)'", got)
 	}
 }

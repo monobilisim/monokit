@@ -38,7 +38,6 @@ func Main(cmd *cobra.Command, args []string) {
 	common.WrapperGetServiceStatus("garageHealth")
 
 	cfg := loadGarageConfigOrDefault()
-	GarageHealthConfig = cfg
 
 	hostname, _ := os.Hostname()
 	healthData := CollectGarageHealthData(cfg, hostname)

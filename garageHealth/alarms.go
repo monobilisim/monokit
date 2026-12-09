@@ -145,7 +145,6 @@ func electLeader(role, selfNodeID string, nodes []NodeResp) (bool, bool, string)
 	return selfNodeID != "" && selfNodeID == leaderID, false, leaderID
 }
 
-// resolveClusterAlarmTarget returns the alarm identifier (empty = host's Config.Identifier) and Redmine subject label.
 func resolveClusterAlarmTarget(cfg GarageConfig, data *GarageHealthData) (string, string) {
 	if name := strings.TrimSpace(cfg.Garage.ClusterName); name != "" {
 		return name, name
@@ -287,8 +286,8 @@ func evaluateAlarmsWithScope(data *GarageHealthData, cfg GarageConfig, sink Alar
 
 	for i := range data.Disks {
 		d := &data.Disks[i]
-		svc := "garage_disk_" + sanitizeKey(d.Path)
-		stateKey := "disk:" + d.Path
+		svc := "garage_disk_" + d.Role + "_" + sanitizeKey(d.Path)
+		stateKey := "disk:" + d.Role + ":" + d.Path
 		if !d.Accessible {
 			healthy = false
 			// Immediate alarm so an EIO / XFS shutdown on a single data disk is never delayed.
@@ -367,6 +366,13 @@ func evaluateMediumTierAlarms(
 	clusterDown, clusterUp func(service, msg string, noInterval bool),
 ) bool {
 	hasUnhealthy := false
+
+	if data.AdminAPIError != "" {
+		hasUnhealthy = true
+		localDown("garage_admin_api", "Garage Admin API error: "+data.AdminAPIError, false)
+	} else {
+		localUp("garage_admin_api", "Garage Admin API endpoints are reachable", false)
+	}
 
 	if data.BlockErrors != nil && data.BlockErrors.Error == "" {
 		if data.BlockErrors.Referenced > 0 {
