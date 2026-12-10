@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -30,6 +32,16 @@ type RedmineResponse struct {
 	Offset     int       `json:"offset"`
 	Limit      int       `json:"limit"`
 }
+
+type ProjectResponse struct {
+	Project Project `json:"project"`
+}
+
+// Project::STATUS_CLOSED in Redmine.
+const redmineProjectStatusClosed = 5
+
+// Redmine identifiers only use these characters; numeric ids match too.
+var redmineIdentifierRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 var ProjectIdentifier string
 
@@ -65,33 +77,127 @@ func Uninstall() {
 	}
 }
 
+// isProjectInactive reports whether the Redmine project this host belongs to is
+// closed. It looks the project up directly and only scans every closed project
+// when a lookup is inconclusive. Errors mean "not inactive": uninstalling is
+// destructive, so it must only happen on a definite answer.
 func isProjectInactive() bool {
-	baseURL := strings.TrimSuffix(common.Config.Redmine.Url, "/") + "/projects.json"
-	apiKey := common.Config.Redmine.Api_key
-	client := &http.Client{}
+	client := &http.Client{Timeout: 30 * time.Second}
 
+	for _, candidate := range projectCandidates() {
+		project, statusCode, err := fetchProject(client, candidate)
+		switch {
+		case err != nil:
+			log.Error().Err(err).Str("project", candidate).Msg("Failed to get the project from redmine for host " + common.Config.Identifier + " while uninstalling monokit.")
+			return false
+		case statusCode == http.StatusNotFound:
+			continue
+		case statusCode != http.StatusOK:
+			// 403 comes from Redmine for archived projects or from the load
+			// balancer when the endpoint is not allowed, so the answer is unknown.
+			log.Warn().Int("statusCode", statusCode).Str("project", candidate).Msg("Project lookup was inconclusive for host " + common.Config.Identifier + ", scanning closed projects instead.")
+			return scanClosedProjects(client)
+		}
+
+		// The first project that exists decides, even if a shorter prefix
+		// belongs to an unrelated closed project.
+		if project.Status != redmineProjectStatusClosed {
+			return false
+		}
+		ProjectIdentifier = project.Identifier
+		return true
+	}
+
+	return false
+}
+
+// projectCandidates returns the identifiers this host's Redmine project may
+// have, most specific first: redmine.project_id, prefixes of the host
+// identifier (longest first), then the streams of the alarm webhooks. Streams
+// come last because they are chosen for Zulip, not Redmine: a shared stream
+// that happens to match an unrelated closed project must not decide.
+func projectCandidates() []string {
+	raw := []string{strings.TrimSpace(common.Config.Redmine.Project_id)}
+
+	parts := strings.Split(common.Config.Identifier, "-")
+	for i := len(parts); i > 0; i-- {
+		raw = append(raw, strings.Join(parts[:i], "-"))
+	}
+
+	for _, webhook := range common.Config.Alarm.Webhook_urls {
+		if u, err := url.Parse(webhook); err == nil {
+			raw = append(raw, u.Query().Get("stream"))
+		}
+	}
+
+	seen := make(map[string]bool)
+	var candidates []string
+	for _, c := range raw {
+		if !redmineIdentifierRe.MatchString(c) || seen[c] {
+			continue
+		}
+		seen[c] = true
+		candidates = append(candidates, c)
+	}
+	return candidates
+}
+
+// fetchProject gets a single project. The project is only returned with
+// http.StatusOK; err is set when no usable answer came back.
+func fetchProject(client *http.Client, identifier string) (*Project, int, error) {
+	req, err := newRedmineRequest("/projects/" + url.PathEscape(identifier) + ".json")
+	if err != nil {
+		return nil, 0, err
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, nil
+	}
+
+	var result ProjectResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("failed to parse project JSON: %w", err)
+	}
+	return &result.Project, resp.StatusCode, nil
+}
+
+func newRedmineRequest(path string) (*http.Request, error) {
+	req, err := http.NewRequest("GET", strings.TrimSuffix(common.Config.Redmine.Url, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Monokit/devel")
+	req.Header.Set("X-Redmine-Api-Key", common.Config.Redmine.Api_key)
+	return req, nil
+}
+
+// scanClosedProjects pages through every closed project and matches them
+// against prefixes of the host identifier.
+func scanClosedProjects(client *http.Client) bool {
 	limit := 100
 	offset := 0
 
 	for {
-		url := fmt.Sprintf("%s?status=5&limit=%d&offset=%d", baseURL, limit, offset)
-		req, err := http.NewRequest("GET", url, nil)
+		req, err := newRedmineRequest(fmt.Sprintf("/projects.json?status=%d&limit=%d&offset=%d", redmineProjectStatusClosed, limit, offset))
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to create request to get the inactive projects from redmine for host " + common.Config.Identifier + " while uninstalling monokit.")
 			return false
 		}
-
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "Monokit/devel")
-		req.Header.Set("X-Redmine-Api-Key", apiKey)
 
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to make request to get the inactive projects from redmine for host " + common.Config.Identifier + " while uninstalling monokit.")
 			return false
 		}
-		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			log.Error().Int("statusCode", resp.StatusCode).Str("body", string(body)).Msg("API returned error for host " + common.Config.Identifier + " while uninstalling monokit.")
 			return false
