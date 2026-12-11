@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
@@ -30,9 +31,16 @@ func (p *ProviderProxy) Name() string {
 	return p.name
 }
 
+// collectTimeout bounds a single plugin RPC. Without it, a plugin blocked on an
+// unreachable backend (e.g. kube-apiserver down) keeps the host waiting forever,
+// and cron-started hosts pile up together with their plugins.
+const collectTimeout = 60 * time.Second
+
 func (p *ProviderProxy) Collect(hostname string) (interface{}, error) {
 	req := &pb.CollectRequest{Hostname: hostname}
-	resp, err := p.client.Collect(context.Background(), req)
+	ctx, cancel := context.WithTimeout(context.Background(), collectTimeout)
+	defer cancel()
+	resp, err := p.client.Collect(ctx, req)
 	if err != nil {
 		log.Error().Str("name", p.name).Str("hostname", hostname).Err(err).Msg("Plugin RPC call to Collect failed")
 		return nil, fmt.Errorf("plugin RPC call to Collect failed for %s: %w", p.name, err)
@@ -47,7 +55,9 @@ func (p *ProviderProxy) Collect(hostname string) (interface{}, error) {
 // CollectStructured gets structured data from the plugin for programmatic access (e.g., versionCheck)
 func (p *ProviderProxy) CollectStructured(hostname string) (interface{}, error) {
 	req := &pb.CollectRequest{Hostname: hostname}
-	resp, err := p.client.CollectStructured(context.Background(), req)
+	ctx, cancel := context.WithTimeout(context.Background(), collectTimeout)
+	defer cancel()
+	resp, err := p.client.CollectStructured(ctx, req)
 	if err != nil {
 		log.Error().Str("name", p.name).Str("hostname", hostname).Err(err).Msg("Plugin RPC call to CollectStructured failed")
 		return nil, fmt.Errorf("plugin RPC call to CollectStructured failed for %s: %w", p.name, err)
