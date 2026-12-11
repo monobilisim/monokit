@@ -251,6 +251,14 @@ These core tools will be available in every monokit installation.
     - Config: `/etc/mono/garage.yaml`
     - Is a plugin, install it with `monokit plugin install garageHealth`.
 
+- entraHealth
+    - Watches the client secrets of Microsoft Entra ID (Office 365) and on-prem AD FS OAuth apps, given as a list, and alarms before they expire.
+    - Alarms once at each `notify_days` mark (default 28, 21, 14 and 7 days left, i.e. weekly through the last four weeks), once more when the secret expires, and sends a recovery when it is renewed.
+    - Proves each secret still works with a client credentials token request. The token's `exp` is only its 60-90 minute lifetime, so the secret's end date is read from Microsoft Graph, which needs the `Application.Read.All` application permission with admin consent; without it, set `expires_at`.
+    - `token_url` and `graph_url` can be overridden per app for on-prem AD FS or sovereign clouds.
+    - A successful check is reused for `check_interval_minutes` (default 60), since each check is a sign-in of the app.
+    - Config: `/etc/mono/entra.yaml`
+
 - ufw
     - Manages UFW rules by downloading and applying IP lists from URLs.
     - Supports both dynamic URL-based rules and static rules.

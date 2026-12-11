@@ -19,6 +19,7 @@ import (
 	news "github.com/monobilisim/monokit/common/redmine/news"
 	verCheck "github.com/monobilisim/monokit/common/versionCheck"
 	"github.com/monobilisim/monokit/daemon"
+	"github.com/monobilisim/monokit/entraHealth"
 	"github.com/monobilisim/monokit/esHealth"
 	"github.com/monobilisim/monokit/lbPolicy"
 	"github.com/monobilisim/monokit/logs"
@@ -86,6 +87,12 @@ func main() {
 		Use:   "opnsenseHealth",
 		Short: "OPNsense Health",
 		Run:   opnsenseHealth.Main,
+	}
+
+	var entraHealthCmd = &cobra.Command{
+		Use:   "entraHealth",
+		Short: "Microsoft Entra ID / AD FS client secret expiry",
+		Run:   entraHealth.Main,
 	}
 
 	var winHealthCmd = &cobra.Command{
@@ -350,6 +357,9 @@ func main() {
 	RootCmd.AddCommand(osHealthCmd)
 	RootCmd.AddCommand(winHealthCmd)
 	RootCmd.AddCommand(opnsenseHealthCmd)
+
+	/// Microsoft app secret expiry
+	RootCmd.AddCommand(entraHealthCmd)
 
 	/// Vault Health
 	VaultCommandAdd()
