@@ -28,6 +28,8 @@ var alarmEmailEmojiReplacer = strings.NewReplacer(
 	":info:", "ℹ️",
 	":red_circle:", "🔴",
 	":warning:", "⚠️",
+	":yellow_circle:", "🟡",
+	":switch:", "🔀",
 )
 
 var AlarmCmd = &cobra.Command{
@@ -392,6 +394,17 @@ func isTeamsWebhookURL(u string) bool {
 		strings.Contains(u, "powerautomate.com")
 }
 
+func isGoogleChatWebhookURL(u string) bool {
+	return strings.Contains(u, "chat.googleapis.com")
+}
+
+// buildGoogleChatPayload turns Zulip-style markup into Google Chat text: emoji
+// shortcodes become Unicode and "**bold**" becomes Chat's "*bold*".
+func buildGoogleChatPayload(m string) ([]byte, error) {
+	text := strings.ReplaceAll(alarmEmailEmojiReplacer.Replace(m), "**", "*")
+	return json.Marshal(map[string]string{"text": text})
+}
+
 func buildTeamsPayload(m string) ([]byte, error) {
 	text := alarmEmailEmojiReplacer.Replace(m)
 	payload := map[string]interface{}{
@@ -449,8 +462,10 @@ func AlarmWithResult(m string, customStream string, customTopic string, onlyFirs
 
 	for i, webhook_url := range Config.Alarm.Webhook_urls {
 		webhookStartTime := time.Now()
+		googleChat := isGoogleChatWebhookURL(webhook_url)
 
-		if customStream != "" {
+		// Google Chat rejects unknown query parameters, so stream/topic are Zulip-only.
+		if customStream != "" && !googleChat {
 			if strings.Contains(webhook_url, "&stream=") {
 				re := regexp.MustCompile(`&stream=[^&]*`)
 				webhook_url = re.ReplaceAllString(webhook_url, "&stream="+customStream)
@@ -459,7 +474,7 @@ func AlarmWithResult(m string, customStream string, customTopic string, onlyFirs
 			}
 		}
 
-		if customTopic != "" {
+		if customTopic != "" && !googleChat {
 			if strings.Contains(webhook_url, "&topic=") {
 				re := regexp.MustCompile(`&topic=[^&]*`)
 				webhook_url = re.ReplaceAllString(webhook_url, "&topic="+customTopic)
@@ -472,6 +487,8 @@ func AlarmWithResult(m string, customStream string, customTopic string, onlyFirs
 		var err error
 		if isTeamsWebhookURL(webhook_url) {
 			body, err = buildTeamsPayload(m)
+		} else if googleChat {
+			body, err = buildGoogleChatPayload(m)
 		} else {
 			body, err = json.Marshal(map[string]string{"text": m})
 		}

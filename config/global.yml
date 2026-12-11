@@ -7,6 +7,8 @@ alarm:
   webhook_urls:
     - example.com
     - example2.com
+    # Google Chat incoming webhook; emoji/bold are converted, stream/topic are not appended
+    # - "https://chat.googleapis.com/v1/spaces/<space>/messages?key=<key>&token=<token>"
 
   smtp:
     enabled: false
