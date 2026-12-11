@@ -1,0 +1,59 @@
+# Client secret expiry for Microsoft Entra ID (Office 365) and on-prem AD FS
+# OAuth apps. Entra ID does not allow secrets without an expiry, so each one
+# needs renewing before it runs out.
+#
+# The presence of this file enables entraHealth. Each app is checked in two ways:
+#   1. A client credentials token request, which proves the secret is still
+#      accepted. The token's own "exp" is only its 60-90 minute lifetime, not
+#      the secret's expiry.
+#   2. The secret's end date: read from Microsoft Graph (passwordCredentials),
+#      or taken from expires_at when that is set.
+#
+# Reading the end date from Graph needs the Application.Read.All *application*
+# permission with admin consent on the app (API permissions > Add a permission >
+# Microsoft Graph > Application permissions). Without it, set expires_at instead.
+# The secret is matched by its first three characters, which Graph reports as
+# the secret's "hint".
+
+# An alarm is sent once at each of these marks (days left), and once more when
+# the secret expires. The default is once a week through the last four weeks.
+notify_days: [28, 21, 14, 7]
+
+# How long a successful check is reused, in minutes. Every check is a sign-in of
+# the app, so it is not repeated on every daemon run. Failures caused by the
+# network, throttling or server errors are retried on the next run.
+check_interval_minutes: 60
+
+# Timeout for each HTTP request, in seconds.
+timeout_seconds: 15
+
+apps:
+  # Entra ID app; the expiry is read from Graph.
+  - name: nextcloud-sso
+    tenant_id: 00000000-0000-0000-0000-000000000000
+    client_id: 00000000-0000-0000-0000-000000000000
+    client_secret: ${ENTRA_NEXTCLOUD_SECRET} # exactly ${VAR} reads an environment variable
+
+  # Entra ID app without Graph permission: give the expiry by hand.
+  # - name: zimbra-o365
+  #   tenant_id: 00000000-0000-0000-0000-000000000000
+  #   client_id: 00000000-0000-0000-0000-000000000000
+  #   client_secret: "..."
+  #   expires_at: 2027-03-01
+
+  # On-prem AD FS (or any other token endpoint). Graph is not asked unless
+  # graph_url is set, so give expires_at if the secret expires. AD FS usually
+  # wants resource (the relying party identifier) rather than scope.
+  # - name: adfs-intranet
+  #   token_url: https://adfs.example.com/adfs/oauth2/token
+  #   client_id: 00000000-0000-0000-0000-000000000000
+  #   client_secret: "..."
+  #   resource: urn:intranet
+  #   expires_at: 2027-03-01
+
+  # Sovereign cloud: set both endpoints.
+  # - name: gov-app
+  #   token_url: https://login.microsoftonline.us/<tenant_id>/oauth2/v2.0/token
+  #   graph_url: https://graph.microsoft.us
+  #   client_id: 00000000-0000-0000-0000-000000000000
+  #   client_secret: "..."
