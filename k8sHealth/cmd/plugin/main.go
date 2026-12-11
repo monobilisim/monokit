@@ -9,10 +9,12 @@ import (
 	"net/rpc"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss" // Add for color profile setting
 	"github.com/hashicorp/go-plugin"
-	"github.com/monobilisim/monokit/common"                             // Added for common.Init and ConfInit
+	"github.com/monobilisim/monokit/common" // Added for common.Init and ConfInit
+	healthplugin "github.com/monobilisim/monokit/common/health/plugin"
 	proto "github.com/monobilisim/monokit/common/health/pluginpb/proto" // Added proto alias
 	"github.com/muesli/termenv"                                         // Add for color profile constants
 	"google.golang.org/grpc"
@@ -144,6 +146,8 @@ func main() {
 	}
 
 	//log.Debug().Msg("[PLUGIN] k8sHealth plugin starting, serving gRPC plugin...")
+
+	healthplugin.ExitWhenParentDies(5 * time.Second)
 
 	plugin.Serve(&plugin.ServeConfig{
 		HandshakeConfig: handshake,

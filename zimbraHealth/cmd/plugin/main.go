@@ -9,10 +9,12 @@ import (
 	"net/rpc"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/hashicorp/go-plugin"
 	"github.com/monobilisim/monokit/common"
+	healthplugin "github.com/monobilisim/monokit/common/health/plugin"
 	proto "github.com/monobilisim/monokit/common/health/pluginpb/proto"
 	"github.com/muesli/termenv"
 	"google.golang.org/grpc"
@@ -147,6 +149,8 @@ func main() {
 		MagicCookieKey:   "MONOKIT_HEALTH",
 		MagicCookieValue: "1",
 	}
+
+	healthplugin.ExitWhenParentDies(5 * time.Second)
 
 	plugin.Serve(&plugin.ServeConfig{
 		HandshakeConfig: handshake,
