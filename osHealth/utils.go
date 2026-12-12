@@ -33,7 +33,12 @@ func GetDiskUsage(path string) (*disk.UsageStat, error) {
 
 // GetVirtualMemory returns virtual memory stats
 func GetVirtualMemory() (*mem.VirtualMemoryStat, error) {
-	return mem.VirtualMemory()
+	v, err := mem.VirtualMemory()
+	if err != nil {
+		return nil, err
+	}
+	adjustVirtualMemory(v)
+	return v, nil
 }
 
 // GetLoadAvg returns load average
