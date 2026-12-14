@@ -55,6 +55,9 @@ type ThresholdsSection struct {
 	RPCConnWarn                 int     `mapstructure:"rpc_conn_warn" yaml:"rpc_conn_warn"`
 	ResyncQueueWarn             int64   `mapstructure:"resync_queue_warn" yaml:"resync_queue_warn"`
 	WorkerConsecutiveErrorsWarn int64   `mapstructure:"worker_consecutive_errors_warn" yaml:"worker_consecutive_errors_warn"`
+	CounterDigestMinutes        int     `mapstructure:"counter_digest_minutes" yaml:"counter_digest_minutes"`
+	CounterQuietRecoveryMinutes int     `mapstructure:"counter_quiet_recovery_minutes" yaml:"counter_quiet_recovery_minutes"`
+	CounterBurstCrit            int64   `mapstructure:"counter_burst_crit" yaml:"counter_burst_crit"`
 }
 
 type AlarmSection struct {
@@ -170,16 +173,24 @@ type ClusterHealthSummary struct {
 	PartitionsAllOk  int    `json:"partitions_all_ok"`
 }
 
+type NodeRoleSummary struct {
+	Zone     string   `json:"zone,omitempty"`
+	Capacity *uint64  `json:"capacity,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+}
+
 type NodeSummary struct {
-	ID              string   `json:"id"`
-	Hostname        string   `json:"hostname"`
-	GarageVersion   string   `json:"garage_version"`
-	IsUp            bool     `json:"is_up"`
-	Draining        bool     `json:"draining"`
-	LastSeenSecsAgo *int64   `json:"last_seen_secs_ago,omitempty"`
-	ResyncQueueLen  *int64   `json:"resync_queue_len,omitempty"`
-	DataUsedPct     *float64 `json:"data_used_pct,omitempty"`
-	MetaUsedPct     *float64 `json:"meta_used_pct,omitempty"`
+	ID              string           `json:"id"`
+	Hostname        string           `json:"hostname"`
+	GarageVersion   string           `json:"garage_version"`
+	IsUp            bool             `json:"is_up"`
+	Draining        bool             `json:"draining"`
+	Role            *NodeRoleSummary `json:"role,omitempty"`
+	IsStorage       bool             `json:"is_storage,omitempty"`
+	LastSeenSecsAgo *int64           `json:"last_seen_secs_ago,omitempty"`
+	ResyncQueueLen  *int64           `json:"resync_queue_len,omitempty"`
+	DataUsedPct     *float64         `json:"data_used_pct,omitempty"`
+	MetaUsedPct     *float64         `json:"meta_used_pct,omitempty"`
 }
 
 type BucketSummary struct {

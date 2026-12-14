@@ -48,6 +48,9 @@ func defaultGarageConfig() GarageConfig {
 				RPCConnWarn:                 1000,
 				ResyncQueueWarn:             0,
 				WorkerConsecutiveErrorsWarn: 5,
+				CounterDigestMinutes:        60,
+				CounterQuietRecoveryMinutes: 60,
+				CounterBurstCrit:            10,
 			},
 		},
 	}
@@ -172,6 +175,15 @@ func applyConfigDefaults(cfg *GarageConfig) {
 	}
 	if t.WorkerConsecutiveErrorsWarn <= 0 {
 		t.WorkerConsecutiveErrorsWarn = dt.WorkerConsecutiveErrorsWarn
+	}
+	if t.CounterDigestMinutes <= 0 {
+		t.CounterDigestMinutes = dt.CounterDigestMinutes
+	}
+	if t.CounterQuietRecoveryMinutes <= 0 {
+		t.CounterQuietRecoveryMinutes = dt.CounterQuietRecoveryMinutes
+	}
+	if t.CounterBurstCrit <= 0 {
+		t.CounterBurstCrit = dt.CounterBurstCrit
 	}
 }
 

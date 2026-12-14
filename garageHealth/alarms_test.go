@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type alarmCall struct {
@@ -16,27 +17,34 @@ type alarmCall struct {
 	service    string
 	message    string
 	noInterval bool
+	interval   float64
 }
 
 type fakeAlarmSink struct {
-	downs      []alarmCall
-	ups        []alarmCall
-	cleared    []string
-	issues     map[string]string
-	subjects   map[string]string
-	createMsgs map[string]string
-	updateMsgs map[string][]string
-	percents   map[string]float64
-	clearedPct []string
-	closed     map[string]string
-	state      map[string]bool
-	counters   map[string]float64
-	nextID     int
-	redmineOK  bool
+	downs            []alarmCall
+	ups              []alarmCall
+	cleared          []string
+	locked           map[string]bool
+	enforceLock      bool
+	deliveryDisabled bool
+	alarmFail        bool
+	issues           map[string]string
+	subjects         map[string]string
+	createMsgs       map[string]string
+	updateMsgs       map[string][]string
+	percents         map[string]float64
+	clearedPct       []string
+	closed           map[string]string
+	state            map[string]bool
+	counters         map[string]float64
+	jsonStore        map[string]string
+	nextID           int
+	redmineOK        bool
 }
 
 func newFakeAlarmSink() *fakeAlarmSink {
 	return &fakeAlarmSink{
+		locked:     make(map[string]bool),
 		issues:     make(map[string]string),
 		subjects:   make(map[string]string),
 		createMsgs: make(map[string]string),
@@ -45,21 +53,43 @@ func newFakeAlarmSink() *fakeAlarmSink {
 		closed:     make(map[string]string),
 		state:      make(map[string]bool),
 		counters:   make(map[string]float64),
+		jsonStore:  make(map[string]string),
 		nextID:     100,
 		redmineOK:  true,
 	}
 }
 
-func (f *fakeAlarmSink) AlarmDown(identifier, service, message string, noInterval bool, _ float64) {
-	f.downs = append(f.downs, alarmCall{identifier: identifier, service: service, message: message, noInterval: noInterval})
+func (f *fakeAlarmSink) AlarmDown(identifier, service, message string, noInterval bool, interval float64) {
+	if f.enforceLock && !noInterval && f.locked[service] {
+		return
+	}
+	if f.alarmFail {
+		f.locked[service] = false
+		return
+	}
+	f.downs = append(f.downs, alarmCall{identifier: identifier, service: service, message: message, noInterval: noInterval, interval: interval})
+	f.locked[service] = true
 }
 
-func (f *fakeAlarmSink) AlarmUp(identifier, service, message string, noInterval bool, _ float64) {
-	f.ups = append(f.ups, alarmCall{identifier: identifier, service: service, message: message, noInterval: noInterval})
+func (f *fakeAlarmSink) AlarmUp(identifier, service, message string, noInterval bool, upInterval float64) {
+	if f.alarmFail {
+		return
+	}
+	f.ups = append(f.ups, alarmCall{identifier: identifier, service: service, message: message, noInterval: noInterval, interval: upInterval})
+	delete(f.locked, service)
+}
+
+func (f *fakeAlarmSink) AlarmLocked(service string) bool {
+	return f.locked[service]
+}
+
+func (f *fakeAlarmSink) DeliveryEnabled() bool {
+	return !f.deliveryDisabled
 }
 
 func (f *fakeAlarmSink) ClearAlarmState(service string) {
 	f.cleared = append(f.cleared, service)
+	delete(f.locked, service)
 }
 
 func (f *fakeAlarmSink) IssueCheckDown(service, subject, message string) {
@@ -150,8 +180,19 @@ func (f *fakeAlarmSink) GetCounter(key string) (float64, bool) {
 	return v, ok
 }
 
-func (f *fakeAlarmSink) SetCounter(key string, val float64) {
-	f.counters[key] = val
+func (f *fakeAlarmSink) GetJSON(key string) (string, bool) {
+	v, ok := f.jsonStore[key]
+	return v, ok && v != ""
+}
+
+func (f *fakeAlarmSink) SetJSON(key, val string) {
+	f.jsonStore[key] = val
+}
+
+func (f *fakeAlarmSink) DeleteKey(key string) {
+	delete(f.jsonStore, key)
+	delete(f.counters, key)
+	delete(f.state, key)
 }
 
 func (f *fakeAlarmSink) findDown(service string) (alarmCall, bool) {
@@ -206,6 +247,24 @@ func TestElectLeader(t *testing.T) {
 	isLeader, isStandalone, leader = electLeader("auto", "solo-node", single)
 	if !isLeader || !isStandalone || leader != "solo-node" {
 		t.Fatalf("standalone auto: got (%v, %v, %q), want (true, true, solo-node)", isLeader, isStandalone, leader)
+	}
+
+	// Prefer storage nodes over lower-ID unassigned or gateway nodes.
+	storageCap := uint64(120_000_000_000_000)
+	mixed := []NodeResp{
+		{ID: "080d-ist1", IsUp: false, Role: &NodeRoleResp{Zone: "ist1", Capacity: &storageCap}},
+		{ID: "294a-ist2", IsUp: true, Role: nil},
+		{ID: "3100-gw", IsUp: true, Role: &NodeRoleResp{Zone: "ist1", Capacity: nil}},
+		{ID: "57cd-izm1", IsUp: true, Role: &NodeRoleResp{Zone: "izm1", Capacity: &storageCap}},
+		{ID: "eaa6-ank1", IsUp: true, Role: &NodeRoleResp{Zone: "ank1", Capacity: &storageCap}},
+	}
+	isLeader, isStandalone, leader = electLeader("auto", "57cd-izm1", mixed)
+	if !isLeader || isStandalone || leader != "57cd-izm1" {
+		t.Fatalf("storage preference (izm1): got (%v, %v, %q), want (true, false, 57cd-izm1)", isLeader, isStandalone, leader)
+	}
+	isLeader, isStandalone, leader = electLeader("auto", "294a-ist2", mixed)
+	if isLeader || isStandalone || leader != "57cd-izm1" {
+		t.Fatalf("unassigned ist2 must not beat storage izm1: got (%v, %v, %q), want (false, false, 57cd-izm1)", isLeader, isStandalone, leader)
 	}
 }
 
@@ -575,8 +634,8 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 	if c, ok := sink.findDown("garage_lmdb_map"); !ok || !strings.Contains(c.message, "[CRITICAL]") {
 		t.Errorf("expected CRITICAL map alarm, got %+v, ok=%v", c, ok)
 	}
-	if c, ok := sink.findDown("garage_disk_data_mnt-garage-disk1"); !ok || !c.noInterval {
-		t.Errorf("expected immediate (noInterval) disk EIO alarm, got %+v, ok=%v", c, ok)
+	if c, ok := sink.findDown("garage_disk_data_mnt-garage-disk1"); !ok || c.noInterval || c.interval != 0 {
+		t.Errorf("expected immediate-locking (noInterval=false, interval=0) disk EIO alarm, got %+v, ok=%v", c, ok)
 	}
 	if c, ok := sink.findDown("garage_block_errors_ref"); !ok || !c.noInterval {
 		t.Errorf("expected immediate referenced block error delta alarm, got %+v, ok=%v", c, ok)
@@ -584,8 +643,11 @@ func TestLocalAlarmsBlockErrorsFreelistAndDiskEIO(t *testing.T) {
 	if _, ok := sink.findDown("garage_block_errors_unref"); ok {
 		t.Error("retired garage_block_errors_unref must not fire alarm")
 	}
-	if c, ok := sink.findDown("garage_block_corruption"); !ok || !c.noInterval {
-		t.Errorf("expected immediate block corruption alarm, got %+v, ok=%v", c, ok)
+	if _, ok := sink.findDown("garage_block_corruption"); ok {
+		t.Error("retired garage_block_corruption must not fire alarm")
+	}
+	if c, ok := sink.findDown("garage_block_integrity"); !ok || !c.noInterval || !strings.Contains(c.message, "[WARNING]") {
+		t.Errorf("expected unified block integrity warning alarm, got %+v, ok=%v", c, ok)
 	}
 	if _, ok := sink.findDown("garage_rpc_conn"); ok {
 		t.Error("retired garage_rpc_conn must not fire alarm")
@@ -842,8 +904,8 @@ func TestSharedPathMetadataAndDataDiskKeys(t *testing.T) {
 
 	evaluateAlarms(data, cfg, sink)
 
-	if c, ok := sink.findDown("garage_disk_metadata_var-lib-garage"); !ok || !c.noInterval {
-		t.Fatalf("inaccessible metadata disk must fire immediate alarm, got %+v, ok=%v", c, ok)
+	if c, ok := sink.findDown("garage_disk_metadata_var-lib-garage"); !ok || c.noInterval || c.interval != 0 {
+		t.Fatalf("inaccessible metadata disk must fire immediate-locking alarm, got %+v, ok=%v", c, ok)
 	}
 	if _, ok := sink.findDown("garage_disk_data_var-lib-garage"); ok {
 		t.Fatal("accessible disk fullness (98%) must not fire alarm in garageHealth")
@@ -876,135 +938,277 @@ func TestRenderCLIHandlesNilAndObjectsQuota(t *testing.T) {
 	}
 }
 
-func TestBlockCorruptionCounterDelta(t *testing.T) {
+func TestDiskEIOFiresOnceAndLocksAcrossTicks(t *testing.T) {
 	cfg := defaultGarageConfig()
 	cfg.Alarm.Enabled = boolPtr(true)
+	iv := 3.0
+	cfg.Alarm.Interval = &iv
 	sink := newFakeAlarmSink()
+	sink.enforceLock = true
 
-	run := func(val float64) *GarageHealthData {
-		sink.downs = nil
-		sink.ups = nil
-		data := &GarageHealthData{
+	makeData := func(accessible bool) *GarageHealthData {
+		return &GarageHealthData{
 			Service:   ServiceStatus{Name: "garage.service", Active: true},
 			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
-			Metrics:   &PrometheusMetrics{Available: true, BlockCorruptionCounter: val},
+			Disks: []DiskStatus{
+				{Role: "data", Path: "/mnt/garage/disk5", Accessible: accessible, Status: "critical", Error: "input/output error"},
+			},
 		}
-		evaluateAlarms(data, cfg, sink)
-		return data
 	}
 
-	d1 := run(9)
-	if !d1.IsHealthy {
-		t.Fatal("initial baseline seeding (9) must not mark unhealthy")
-	}
-	if _, ok := sink.findDown("garage_block_corruption"); ok {
-		t.Fatal("initial baseline seeding must not fire alarm")
-	}
-	if _, ok := sink.findUp("garage_block_corruption"); !ok {
-		t.Fatal("initial baseline seeding should call localUp")
+	evaluateAlarms(makeData(false), cfg, sink)
+	if len(sink.downs) != 1 || sink.downs[0].noInterval || sink.downs[0].interval != 0 {
+		t.Fatalf("tick 1: expected 1 immediate-locking disk alarm, got %+v", sink.downs)
 	}
 
-	d2 := run(9)
-	if !d2.IsHealthy {
-		t.Fatal("unchanged counter must remain healthy")
-	}
-	if _, ok := sink.findDown("garage_block_corruption"); ok {
-		t.Fatal("unchanged counter must not fire alarm")
-	}
-
-	d3 := run(11)
-	if d3.IsHealthy {
-		t.Fatal("increasing counter must mark unhealthy")
-	}
-	c, ok := sink.findDown("garage_block_corruption")
-	if !ok || !c.noInterval || !strings.Contains(c.message, "increased by 2 (prev=9, current=11)") {
-		t.Fatalf("unexpected delta alarm: %+v, ok=%v", c, ok)
+	// Subsequent ticks while still inaccessible must be suppressed by the alarm lock.
+	evaluateAlarms(makeData(false), cfg, sink)
+	evaluateAlarms(makeData(false), cfg, sink)
+	if len(sink.downs) != 1 {
+		t.Fatalf("ticks 2-3: locked disk EIO must not re-fire, got %d downs", len(sink.downs))
 	}
 
-	d4 := run(11)
-	if !d4.IsHealthy {
-		t.Fatal("steady counter after spike should recover")
-	}
-	if _, ok := sink.findUp("garage_block_corruption"); !ok {
-		t.Fatal("steady counter should emit localUp")
+	evaluateAlarms(makeData(true), cfg, sink)
+	if _, ok := sink.findUp("garage_disk_data_mnt-garage-disk5"); !ok {
+		t.Fatal("tick 4: expected disk recovery alarm")
 	}
 
-	d5 := run(0)
-	if !d5.IsHealthy {
-		t.Fatal("restart reset to 0 should stay healthy")
-	}
-	if _, ok := sink.findUp("garage_block_corruption"); !ok {
-		t.Fatal("restart reset to 0 should emit localUp")
-	}
-	if sink.counters["counter:block_corruption"] != 0 {
-		t.Fatalf("baseline should reset to 0, got %v", sink.counters["counter:block_corruption"])
-	}
-
-	sink.counters["counter:block_corruption"] = 11
-	d6 := run(2)
-	if d6.IsHealthy {
-		t.Fatal("restart with non-zero counter (2) must alert")
-	}
-	if _, ok := sink.findDown("garage_block_corruption"); !ok {
-		t.Fatal("restart with non-zero counter must fire alarm")
+	sink.downs = nil
+	evaluateAlarms(makeData(false), cfg, sink)
+	if len(sink.downs) != 1 {
+		t.Fatalf("tick 5: expected new immediate alarm after recovery, got %+v", sink.downs)
 	}
 }
 
-func TestScrubPersistentErrorsDelta(t *testing.T) {
+func TestBlockIntegrityUnifiedIncidentDigestBurstAndQuietRecovery(t *testing.T) {
 	cfg := defaultGarageConfig()
 	cfg.Alarm.Enabled = boolPtr(true)
 	sink := newFakeAlarmSink()
+	base := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 
-	run := func(scrubPersistent int64, workerConsec int64) *GarageHealthData {
+	runAt := func(offsetMins int, corr float64, scrub int64) *GarageHealthData {
 		sink.downs = nil
 		sink.ups = nil
-		var errWorkers []WorkerErrorInfo
-		if workerConsec > 0 {
-			errWorkers = append(errWorkers, WorkerErrorInfo{
-				Name:              "Table sync",
-				State:             "busy",
-				ConsecutiveErrors: workerConsec,
-			})
-		}
 		data := &GarageHealthData{
+			checkedAt: base.Add(time.Duration(offsetMins) * time.Minute),
 			Service:   ServiceStatus{Name: "garage.service", Active: true},
 			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			Metrics:   &PrometheusMetrics{Available: true, BlockCorruptionCounter: corr},
 			Workers: &WorkerSummary{
-				Total:        5,
-				ErrorWorkers: errWorkers,
-				Scrub:        &ScrubWorkerInfo{State: "idle", PersistentErrors: scrubPersistent},
+				Total: 5,
+				Scrub: &ScrubWorkerInfo{State: "busy", PersistentErrors: scrub},
 			},
 		}
 		evaluateAlarms(data, cfg, sink)
 		return data
 	}
 
-	d1 := run(647, 10)
-	if !d1.IsHealthy {
-		t.Fatal("baseline scrub=647 and retired worker consecutive errors must stay healthy")
+	if d := runAt(0, 9, 647); !d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("baseline seeding should stay healthy and silent, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
 	}
-	if _, ok := sink.findDown("garage_workers"); ok {
-		t.Fatal("retired garage_workers must not fire alarm")
-	}
-	if _, ok := sink.findDown("garage_scrub_errors"); ok {
-		t.Fatal("baseline scrub=647 must not alarm garage_scrub_errors")
+	if _, ok := sink.findUp("garage_block_integrity"); ok {
+		t.Fatal("baseline seeding must not emit garage_block_integrity up")
 	}
 
-	d2 := run(650, 0)
-	if d2.IsHealthy {
-		t.Fatal("scrub persistentErrors increase (647 -> 650) must alert")
-	}
-	c, ok := sink.findDown("garage_scrub_errors")
-	if !ok || !c.noInterval || !strings.Contains(c.message, "scrub persistentErrors increased by +3 (647 -> 650)") {
-		t.Fatalf("expected immediate garage_scrub_errors alarm, got %+v, ok=%v", c, ok)
+	if d := runAt(5, 9, 647); !d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("unchanged counters must stay healthy, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
 	}
 
-	d3 := run(650, 0)
-	if !d3.IsHealthy {
-		t.Fatal("unchanged scrub=650 should recover")
+	// Simultaneous +1 on corruption and scrub must emit a single unified WARNING alarm.
+	d := runAt(10, 10, 648)
+	if d.IsHealthy {
+		t.Fatal("first increment must mark unhealthy")
 	}
-	if _, ok := sink.findUp("garage_scrub_errors"); !ok {
-		t.Fatal("expected garage_scrub_errors recovery")
+	if len(sink.downs) != 1 {
+		t.Fatalf("expected 1 unified alarm on simultaneous corr+scrub increment, got %+v", sink.downs)
+	}
+	c := sink.downs[0]
+	if c.service != "garage_block_integrity" || !strings.Contains(c.message, "[WARNING]") ||
+		!strings.Contains(c.message, "corruption=+1 (9->10)") || !strings.Contains(c.message, "scrub_persistent=+1 (647->648)") {
+		t.Fatalf("unexpected first integrity alarm: %+v", c)
+	}
+
+	// Flat tick 5m later must NOT emit premature recovery.
+	if d := runAt(15, 10, 648); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("5m flat tick must stay active without down alarm, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if _, ok := sink.findUp("garage_block_integrity"); ok {
+		t.Fatal("5m flat tick must not emit premature recovery")
+	}
+
+	// Ongoing small increments within 60m digest window must be suppressed and accumulated.
+	if d := runAt(20, 12, 650); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("small increment inside digest window must be suppressed, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if _, ok := sink.findUp("garage_block_integrity"); ok {
+		t.Fatal("increment inside digest window must not emit recovery")
+	}
+
+	// At 60m since last notification (10 + 60 = 70), rollup digest fires with accumulated +2 and incident total +3.
+	d = runAt(70, 12, 650)
+	if d.IsHealthy || len(sink.downs) != 1 {
+		t.Fatalf("expected 1 hourly digest at t+70m, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if !strings.Contains(sink.downs[0].message, "[WARNING] Garage block integrity digest (60m)") ||
+		!strings.Contains(sink.downs[0].message, "corruption=+2 (10->12, incident total +3)") ||
+		!strings.Contains(sink.downs[0].message, "scrub_persistent=+2 (648->650, incident total +3)") {
+		t.Fatalf("unexpected digest message: %s", sink.downs[0].message)
+	}
+
+	// Crossing burst threshold (incident total 3 + 7 = 10 >= 10) escalates immediately to CRITICAL.
+	d = runAt(75, 19, 657)
+	if d.IsHealthy || len(sink.downs) != 1 {
+		t.Fatalf("expected immediate CRITICAL escalation on burst, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if !strings.Contains(sink.downs[0].message, "[CRITICAL]") || !strings.Contains(sink.downs[0].message, "incident total +10") {
+		t.Fatalf("unexpected burst escalation message: %s", sink.downs[0].message)
+	}
+
+	// Further increment after escalation must respect the 60m digest window (no 5m spam).
+	if d := runAt(80, 20, 657); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("post-escalation increment inside digest window must be suppressed, downs=%+v", sink.downs)
+	}
+
+	// At 60m after escalation (75 + 60 = 135), CRITICAL digest reports accumulated +1.
+	d = runAt(135, 20, 657)
+	if d.IsHealthy || len(sink.downs) != 1 || !strings.Contains(sink.downs[0].message, "[CRITICAL] Garage block integrity digest (60m)") {
+		t.Fatalf("expected CRITICAL digest at t+135m, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+
+	// At 60m after last increment (80 + 60 = 140), quiet recovery emits [:check:] and clears active state.
+	d = runAt(140, 20, 657)
+	if !d.IsHealthy {
+		t.Fatal("quiet recovery at t+140m should restore healthy state")
+	}
+	up, ok := sink.findUp("garage_block_integrity")
+	if !ok || !strings.Contains(up.message, "for 60m") || !strings.Contains(up.message, "corruption=+11 (current=20)") || !strings.Contains(up.message, "scrub_persistent=+10 (current=657)") {
+		t.Fatalf("unexpected quiet recovery alarm: %+v, ok=%v", up, ok)
+	}
+}
+
+func TestBlockIntegrityImmediateBurstAndWebhookRetry(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("first increment at burst threshold fires CRITICAL immediately", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		eval := func(mins int, corr float64) {
+			sink.downs = nil
+			sink.ups = nil
+			evaluateAlarms(&GarageHealthData{
+				checkedAt: base.Add(time.Duration(mins) * time.Minute),
+				Service:   ServiceStatus{Name: "garage.service", Active: true},
+				HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+				Metrics:   &PrometheusMetrics{Available: true, BlockCorruptionCounter: corr},
+			}, cfg, sink)
+		}
+		eval(0, 5)
+		eval(5, 17)
+		c, ok := sink.findDown("garage_block_integrity")
+		if !ok || !strings.Contains(c.message, "[CRITICAL]") || !strings.Contains(c.message, "corruption=+12 (5->17)") {
+			t.Fatalf("expected immediate CRITICAL burst alarm, got %+v, ok=%v", c, ok)
+		}
+	})
+
+	t.Run("webhook failure preserves unnotified delta and retries on next tick", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		eval := func(mins int, corr float64) *GarageHealthData {
+			sink.downs = nil
+			sink.ups = nil
+			d := &GarageHealthData{
+				checkedAt: base.Add(time.Duration(mins) * time.Minute),
+				Service:   ServiceStatus{Name: "garage.service", Active: true},
+				HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+				Metrics:   &PrometheusMetrics{Available: true, BlockCorruptionCounter: corr},
+			}
+			evaluateAlarms(d, cfg, sink)
+			return d
+		}
+
+		eval(0, 9)
+		sink.alarmFail = true
+		d1 := eval(5, 10)
+		if d1.IsHealthy || len(sink.downs) != 0 || sink.AlarmLocked("garage_block_integrity") {
+			t.Fatalf("failed webhook must keep unhealthy and unlocked, healthy=%v downs=%+v locked=%v", d1.IsHealthy, sink.downs, sink.AlarmLocked("garage_block_integrity"))
+		}
+
+		// Webhook recovers on next tick with counter still at 10: original 9->10 delta must be delivered.
+		sink.alarmFail = false
+		d2 := eval(10, 10)
+		if d2.IsHealthy {
+			t.Fatal("retried alert tick should remain unhealthy")
+		}
+		c, ok := sink.findDown("garage_block_integrity")
+		if !ok || !strings.Contains(c.message, "corruption=+1 (9->10)") {
+			t.Fatalf("expected retried delta 9->10, got %+v, ok=%v", c, ok)
+		}
+
+		// Failed recovery webhook must stay active and retry on the next quiet tick.
+		sink.alarmFail = true
+		d3 := eval(70, 10)
+		if d3.IsHealthy {
+			t.Fatal("failed recovery webhook must keep incident active")
+		}
+		if _, ok := sink.findUp("garage_block_integrity"); ok {
+			t.Fatal("failed recovery webhook must not record up delivery")
+		}
+		sink.alarmFail = false
+		d4 := eval(75, 10)
+		if !d4.IsHealthy {
+			t.Fatal("expected retried recovery to restore healthy state at t+75m")
+		}
+		if _, ok := sink.findUp("garage_block_integrity"); !ok {
+			t.Fatalf("expected retried garage_block_integrity recovery at t+75m, ups=%+v", sink.ups)
+		}
+	})
+}
+
+func TestBlockIntegrityScrubDecreaseAndRebootReset(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+	base := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+
+	runAt := func(mins int, corr float64, scrub int64) *GarageHealthData {
+		sink.downs = nil
+		sink.ups = nil
+		d := &GarageHealthData{
+			checkedAt: base.Add(time.Duration(mins) * time.Minute),
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			Metrics:   &PrometheusMetrics{Available: true, BlockCorruptionCounter: corr},
+			Workers:   &WorkerSummary{Total: 5, Scrub: &ScrubWorkerInfo{State: "idle", PersistentErrors: scrub}},
+		}
+		evaluateAlarms(d, cfg, sink)
+		return d
+	}
+
+	runAt(0, 41, 666)
+
+	// Scrub decrease (666 -> 50) must reset baseline silently without alarming.
+	if d := runAt(5, 41, 50); !d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("scrub persistentErrors decrease must not alarm, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+
+	// Clean reboot resetting block_corruption_counter (41 -> 0) must stay healthy and silent.
+	if d := runAt(10, 0, 50); !d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("clean corruption reset to 0 must not alarm, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+
+	// Resetting from 15 -> 2 (restart with 2 new corruptions before poll) must alert tagged after restart and enter digest window.
+	sink.jsonStore = make(map[string]string)
+	runAt(15, 15, 50)
+	d := runAt(20, 2, 50)
+	if d.IsHealthy || len(sink.downs) != 1 {
+		t.Fatalf("post-reboot non-zero corruption must alert, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if !strings.Contains(sink.downs[0].message, "[WARNING]") || !strings.Contains(sink.downs[0].message, "0->2 after restart") {
+		t.Fatalf("unexpected post-reboot message: %s", sink.downs[0].message)
+	}
+	// Next +1 5m later is absorbed by the digest window instead of flooding.
+	if d2 := runAt(25, 3, 50); d2.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("post-reboot subsequent +1 must be suppressed inside digest window, downs=%+v", sink.downs)
 	}
 }
 
@@ -1133,8 +1337,8 @@ func TestUnifiedClusterHealthAndRetiredAlarmCleanup(t *testing.T) {
 				PartitionsAllOk:  192,
 			},
 			Nodes: []NodeSummary{
-				{ID: "n1", Hostname: "pve91.ist1", IsUp: true},
-				{ID: "n2", Hostname: "pve91.ank1", IsUp: false, LastSeenSecsAgo: &secsAgo},
+				{ID: "n1", Hostname: "pve91.ist1", IsUp: true, IsStorage: true},
+				{ID: "n2", Hostname: "pve91.ank1", IsUp: false, IsStorage: true, LastSeenSecsAgo: &secsAgo},
 			},
 			VersionMismatch:  true,
 			Versions:         []string{"v2.5.0", "v2.6.0"},
@@ -1169,15 +1373,109 @@ func TestUnifiedClusterHealthAndRetiredAlarmCleanup(t *testing.T) {
 	}
 }
 
+func TestClusterHealthRoleSeverityAndNilHealth(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	secs546 := int64(546)
+	secs120 := int64(120)
+	storageCap := uint64(120_000_000_000_000)
+
+	t.Run("unassigned node down with healthy storage emits WARNING", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		data := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			IsLeader:  true,
+			Cluster: &ClusterStatus{
+				Health: &ClusterHealthSummary{
+					Status:           "healthy",
+					StorageNodes:     3,
+					StorageNodesUp:   3,
+					Partitions:       256,
+					PartitionsQuorum: 256,
+					PartitionsAllOk:  256,
+				},
+				Nodes: []NodeSummary{
+					{ID: "n1", Hostname: "pve91.ist1", IsUp: true, IsStorage: true, Role: &NodeRoleSummary{Zone: "ist1", Capacity: &storageCap}},
+					{ID: "n2", Hostname: "pve91.ist2.mono.biz", IsUp: false, IsStorage: false, Role: nil, LastSeenSecsAgo: &secs546},
+				},
+			},
+		}
+		evaluateAlarms(data, cfg, sink)
+		c, ok := sink.findDown("garage_cluster_health")
+		if !ok {
+			t.Fatal("expected garage_cluster_health alarm")
+		}
+		if !strings.HasPrefix(c.message, "[WARNING]") || !strings.Contains(c.message, "pve91.ist2.mono.biz [no-role] (last seen 546s ago)") {
+			t.Fatalf("expected WARNING with [no-role] tag, got: %s", c.message)
+		}
+	})
+
+	t.Run("gateway node down with healthy storage emits WARNING", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		data := &GarageHealthData{
+			Service:   ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			IsLeader:  true,
+			Cluster: &ClusterStatus{
+				Health: &ClusterHealthSummary{
+					Status:           "healthy",
+					StorageNodes:     3,
+					StorageNodesUp:   3,
+					Partitions:       256,
+					PartitionsQuorum: 256,
+					PartitionsAllOk:  256,
+				},
+				Nodes: []NodeSummary{
+					{ID: "gw1", Hostname: "gw.ist1", IsUp: false, IsStorage: false, Role: &NodeRoleSummary{Zone: "ist1", Capacity: nil}, LastSeenSecsAgo: &secs120},
+				},
+			},
+		}
+		evaluateAlarms(data, cfg, sink)
+		c, ok := sink.findDown("garage_cluster_health")
+		if !ok || !strings.HasPrefix(c.message, "[WARNING]") || !strings.Contains(c.message, "gw.ist1 [gateway] (last seen 120s ago)") {
+			t.Fatalf("expected WARNING with [gateway] tag, got: %+v, ok=%v", c, ok)
+		}
+	})
+
+	t.Run("nil Cluster.Health skips garage_cluster_health evaluation", func(t *testing.T) {
+		sink := newFakeAlarmSink()
+		data := &GarageHealthData{
+			Service:       ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI:     HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			AdminAPIError: "GetClusterHealth: timeout",
+			IsLeader:      true,
+			Cluster: &ClusterStatus{
+				Health: nil,
+				Nodes: []NodeSummary{
+					{ID: "n2", Hostname: "pve91.ist2.mono.biz", IsUp: false, LastSeenSecsAgo: &secs546},
+				},
+			},
+		}
+		evaluateAlarms(data, cfg, sink)
+		if _, ok := sink.findDown("garage_cluster_health"); ok {
+			t.Fatal("nil Cluster.Health must skip garage_cluster_health down alarm")
+		}
+		if _, ok := sink.findUp("garage_cluster_health"); ok {
+			t.Fatal("nil Cluster.Health must skip garage_cluster_health up alarm")
+		}
+		if _, ok := sink.findDown("garage_admin_api"); !ok {
+			t.Fatal("expected garage_admin_api alarm when GetClusterHealth failed")
+		}
+	})
+}
+
 func TestBlockErrorsRefDelta(t *testing.T) {
 	cfg := defaultGarageConfig()
 	cfg.Alarm.Enabled = boolPtr(true)
 	sink := newFakeAlarmSink()
+	base := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
 
-	run := func(ref int) *GarageHealthData {
+	runAt := func(mins int, ref int) *GarageHealthData {
 		sink.downs = nil
 		sink.ups = nil
 		data := &GarageHealthData{
+			checkedAt:   base.Add(time.Duration(mins) * time.Minute),
 			Service:     ServiceStatus{Name: "garage.service", Active: true},
 			HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
 			BlockErrors: &BlockErrorSummary{Total: ref + 5, Referenced: ref, Unreferenced: 5},
@@ -1186,7 +1484,7 @@ func TestBlockErrorsRefDelta(t *testing.T) {
 		return data
 	}
 
-	d1 := run(2)
+	d1 := runAt(0, 2)
 	if !d1.IsHealthy {
 		t.Fatal("initial baseline seeding (2) must not mark unhealthy")
 	}
@@ -1194,29 +1492,345 @@ func TestBlockErrorsRefDelta(t *testing.T) {
 		t.Fatal("initial baseline seeding must not alarm")
 	}
 
-	d2 := run(4)
+	// Webhook failure must preserve pending delta and retry on the next tick.
+	sink.alarmFail = true
+	d2Fail := runAt(5, 4)
+	if d2Fail.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("failed webhook must keep unhealthy and record 0 delivered alarms, healthy=%v downs=%+v", d2Fail.IsHealthy, sink.downs)
+	}
+	sink.alarmFail = false
+	d2 := runAt(10, 4)
 	if d2.IsHealthy {
 		t.Fatal("increase (2 -> 4) must alert")
 	}
 	c, ok := sink.findDown("garage_block_errors_ref")
-	if !ok || !c.noInterval || !strings.Contains(c.message, "+2 (prev=2, current=4)") {
+	if !ok || !c.noInterval || !strings.Contains(c.message, "[CRITICAL]") || !strings.Contains(c.message, "+2 (prev=2, current=4)") {
 		t.Fatalf("unexpected delta alarm: %+v, ok=%v", c, ok)
 	}
 
-	d3 := run(1)
-	if !d3.IsHealthy {
-		t.Fatal("drop (4 -> 1) should lower baseline without alarming")
+	// Steady count 5m later must NOT emit premature recovery.
+	if d := runAt(15, 4); d.IsHealthy {
+		t.Fatal("steady count within quiet window must stay active")
 	}
-	if sink.counters["counter:block_errors_ref"] != 1 {
-		t.Fatalf("baseline should drop to 1, got %v", sink.counters["counter:block_errors_ref"])
+	if _, ok := sink.findUp("garage_block_errors_ref"); ok {
+		t.Fatal("steady count within quiet window must not emit premature recovery")
 	}
 
-	d4 := run(2)
+	// Drop (4 -> 1) lowers baseline without alarming; stays active until 60m quiet window elapses (lastIncAt=5m -> 65m).
+	if d := runAt(20, 1); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("drop inside quiet window must not alarm, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if _, ok := sink.findUp("garage_block_errors_ref"); ok {
+		t.Fatal("drop inside quiet window must not prematurely recover")
+	}
+
+	// Quiet recovery at t+65m (60m after t+5m increment).
+	dRec := runAt(65, 1)
+	if !dRec.IsHealthy {
+		t.Fatal("quiet recovery should restore healthy state")
+	}
+	up, ok := sink.findUp("garage_block_errors_ref")
+	if !ok || !strings.Contains(up.message, "for 60m") || !strings.Contains(up.message, "incident total +2, current=1") {
+		t.Fatalf("unexpected quiet recovery: %+v, ok=%v", up, ok)
+	}
+
+	// Subsequent rise (1 -> 2) must alert immediately again.
+	d4 := runAt(70, 2)
 	if d4.IsHealthy {
 		t.Fatal("subsequent rise (1 -> 2) must alert again")
 	}
-	if _, ok := sink.findDown("garage_block_errors_ref"); !ok {
-		t.Fatal("expected alarm after drop and subsequent rise")
+	c2, ok := sink.findDown("garage_block_errors_ref")
+	if !ok || !strings.Contains(c2.message, "+1 (prev=1, current=2)") {
+		t.Fatalf("expected immediate alarm after recovery and subsequent rise, got %+v, ok=%v", c2, ok)
+	}
+}
+
+func TestBlockErrorsRefDigestRollup(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+	base := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
+
+	runAt := func(mins int, ref int) *GarageHealthData {
+		sink.downs = nil
+		sink.ups = nil
+		data := &GarageHealthData{
+			checkedAt:   base.Add(time.Duration(mins) * time.Minute),
+			Service:     ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			BlockErrors: &BlockErrorSummary{Total: ref, Referenced: ref},
+		}
+		evaluateAlarms(data, cfg, sink)
+		return data
+	}
+
+	runAt(0, 2)
+	runAt(5, 4)
+	if c, ok := sink.findDown("garage_block_errors_ref"); !ok || !strings.Contains(c.message, "+2 (prev=2, current=4)") {
+		t.Fatalf("expected initial +2 alarm, got %+v, ok=%v", c, ok)
+	}
+
+	// Increments inside 60m digest window must accumulate without spamming.
+	if d := runAt(10, 5); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("t+10m increment must be suppressed inside digest window, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	if d := runAt(20, 7); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("t+20m increment must be suppressed inside digest window, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+
+	// At 60m since initial notification (5 + 60 = 65), digest rollup fires with +3 and incident total +5.
+	d := runAt(65, 7)
+	if d.IsHealthy {
+		t.Fatal("digest tick must remain unhealthy")
+	}
+	c, ok := sink.findDown("garage_block_errors_ref")
+	if !ok || !strings.Contains(c.message, "[CRITICAL] Garage referenced block errors digest (60m): +3 (prev=4, current=7, incident total +5)") {
+		t.Fatalf("unexpected block_errors_ref digest: %+v, ok=%v", c, ok)
+	}
+}
+
+func TestClusterHealthWarningToCriticalEscalationAndRecovery(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	iv := 3.0
+	cfg.Alarm.Interval = &iv
+	sink := newFakeAlarmSink()
+	sink.enforceLock = true
+
+	secs546 := int64(546)
+	secs646 := int64(646)
+	storageCap := uint64(120_000_000_000_000)
+
+	// Step 1: unassigned node down -> fires WARNING and locks.
+	warnData := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Cluster: &ClusterStatus{
+			Health: &ClusterHealthSummary{Status: "healthy", StorageNodes: 3, StorageNodesUp: 3, Partitions: 256, PartitionsQuorum: 256, PartitionsAllOk: 256},
+			Nodes: []NodeSummary{
+				{ID: "n1", Hostname: "pve91.ist1", IsUp: true, IsStorage: true, Role: &NodeRoleSummary{Zone: "ist1", Capacity: &storageCap}},
+				{ID: "n2", Hostname: "pve91.ist2.mono.biz", IsUp: false, IsStorage: false, Role: nil, LastSeenSecsAgo: &secs546},
+			},
+		},
+	}
+	evaluateAlarms(warnData, cfg, sink)
+	c, ok := sink.findDown("garage_cluster_health")
+	if !ok || !strings.HasPrefix(c.message, "[WARNING]") || c.noInterval {
+		t.Fatalf("step 1: expected WARNING with noInterval=false, got %+v, ok=%v", c, ok)
+	}
+	if lvl, _ := sink.GetJSON(clusterHealthLevelKey); lvl != "WARNING" {
+		t.Fatalf("step 1: stored level = %q, want WARNING", lvl)
+	}
+
+	// Step 2: still WARNING -> suppressed by alarm lock.
+	sink.downs = nil
+	evaluateAlarms(warnData, cfg, sink)
+	if len(sink.downs) != 0 {
+		t.Fatalf("step 2: repeated WARNING while locked must be suppressed, got %+v", sink.downs)
+	}
+
+	// Step 3: storage node also goes down -> escalates immediately to CRITICAL (noInterval=true).
+	critData := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Cluster: &ClusterStatus{
+			Health: &ClusterHealthSummary{Status: "degraded", StorageNodes: 3, StorageNodesUp: 2, Partitions: 256, PartitionsQuorum: 256, PartitionsAllOk: 0},
+			Nodes: []NodeSummary{
+				{ID: "n1", Hostname: "pve91.ist1", IsUp: true, IsStorage: true, Role: &NodeRoleSummary{Zone: "ist1", Capacity: &storageCap}},
+				{ID: "n2", Hostname: "pve91.ist2.mono.biz", IsUp: false, IsStorage: false, Role: nil, LastSeenSecsAgo: &secs546},
+				{ID: "n3", Hostname: "pve91.ank1.mono.biz", IsUp: false, IsStorage: true, Role: &NodeRoleSummary{Zone: "ank1", Capacity: &storageCap}, LastSeenSecsAgo: &secs646},
+			},
+		},
+	}
+	sink.downs = nil
+	evaluateAlarms(critData, cfg, sink)
+	c, ok = sink.findDown("garage_cluster_health")
+	if !ok || !strings.HasPrefix(c.message, "[CRITICAL]") || !c.noInterval {
+		t.Fatalf("step 3: expected immediate CRITICAL escalation (noInterval=true), got %+v, ok=%v", c, ok)
+	}
+	if lvl, _ := sink.GetJSON(clusterHealthLevelKey); lvl != "CRITICAL" {
+		t.Fatalf("step 3: stored level = %q, want CRITICAL", lvl)
+	}
+
+	// Step 4: subsequent CRITICAL tick stays locked and suppressed.
+	sink.downs = nil
+	evaluateAlarms(critData, cfg, sink)
+	if len(sink.downs) != 0 {
+		t.Fatalf("step 4: repeated CRITICAL after escalation must be suppressed, got %+v", sink.downs)
+	}
+
+	// Step 5: full recovery clears lock and stored severity level.
+	okData := &GarageHealthData{
+		Service:   ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI: HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		IsLeader:  true,
+		Cluster: &ClusterStatus{
+			Health: &ClusterHealthSummary{Status: "healthy", StorageNodes: 3, StorageNodesUp: 3, Partitions: 256, PartitionsQuorum: 256, PartitionsAllOk: 256},
+			Nodes: []NodeSummary{
+				{ID: "n1", Hostname: "pve91.ist1", IsUp: true, IsStorage: true, Role: &NodeRoleSummary{Zone: "ist1", Capacity: &storageCap}},
+				{ID: "n2", Hostname: "pve91.ist2.mono.biz", IsUp: true, IsStorage: false, Role: nil},
+				{ID: "n3", Hostname: "pve91.ank1.mono.biz", IsUp: true, IsStorage: true, Role: &NodeRoleSummary{Zone: "ank1", Capacity: &storageCap}},
+			},
+		},
+	}
+	sink.ups = nil
+	evaluateAlarms(okData, cfg, sink)
+	if _, ok := sink.findUp("garage_cluster_health"); !ok {
+		t.Fatal("step 5: expected cluster recovery alarm")
+	}
+	if lvl, found := sink.GetJSON(clusterHealthLevelKey); found || lvl != "" {
+		t.Fatalf("step 5: expected stored severity cleared on recovery, got %q (found=%v)", lvl, found)
+	}
+
+	// Non-leader handover also clears stored severity level.
+	sink.SetJSON(clusterHealthLevelKey, "WARNING")
+	okData.IsLeader = false
+	evaluateAlarms(okData, cfg, sink)
+	if lvl, found := sink.GetJSON(clusterHealthLevelKey); found || lvl != "" {
+		t.Fatalf("follower handover must clear stored severity level, got %q (found=%v)", lvl, found)
+	}
+}
+
+func TestCounterAlarmsDoNotStickWhenDeliveryDisabled(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+	sink.deliveryDisabled = true
+	base := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+
+	runAt := func(mins int, corr float64, ref int) *GarageHealthData {
+		sink.downs = nil
+		sink.ups = nil
+		d := &GarageHealthData{
+			checkedAt:   base.Add(time.Duration(mins) * time.Minute),
+			Service:     ServiceStatus{Name: "garage.service", Active: true},
+			HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+			Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: corr},
+			BlockErrors: &BlockErrorSummary{Total: ref, Referenced: ref},
+		}
+		evaluateAlarms(d, cfg, sink)
+		return d
+	}
+
+	if d := runAt(0, 9, 0); !d.IsHealthy {
+		t.Fatal("baseline seed should be healthy")
+	}
+	if d := runAt(5, 10, 1); d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("tick with increase should report unhealthy with 0 delivered downs, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+	// Next flat tick must NOT remain stuck Active/unhealthy when delivery is disabled.
+	if d := runAt(10, 10, 1); !d.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("flat tick with delivery disabled must return healthy without stuck Active state, healthy=%v downs=%+v", d.IsHealthy, sink.downs)
+	}
+}
+
+func TestActiveIncidentsPreserveUnhealthyOnTransientMissingData(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+	base := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+
+	// Seed and trigger both active incidents.
+	evaluateAlarms(&GarageHealthData{
+		checkedAt:   base,
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: 1},
+		BlockErrors: &BlockErrorSummary{Total: 1, Referenced: 1},
+	}, cfg, sink)
+	evaluateAlarms(&GarageHealthData{
+		checkedAt:   base.Add(5 * time.Minute),
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: 2},
+		BlockErrors: &BlockErrorSummary{Total: 2, Referenced: 2},
+	}, cfg, sink)
+
+	// Transient failure: metrics unavailable, workers errored, block errors errored, even past 60m.
+	sink.downs = nil
+	sink.ups = nil
+	missing := &GarageHealthData{
+		checkedAt:   base.Add(90 * time.Minute),
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Metrics:     &PrometheusMetrics{Available: false},
+		Workers:     &WorkerSummary{Error: "timeout"},
+		BlockErrors: &BlockErrorSummary{Error: "timeout"},
+	}
+	evaluateAlarms(missing, cfg, sink)
+	if missing.IsHealthy {
+		t.Fatal("transient missing metrics/workers/block_errors must preserve IsHealthy=false during active incidents")
+	}
+	if _, ok := sink.findUp("garage_block_integrity"); ok {
+		t.Fatal("transient missing data must not trigger garage_block_integrity recovery")
+	}
+	if _, ok := sink.findUp("garage_block_errors_ref"); ok {
+		t.Fatal("transient missing data must not trigger garage_block_errors_ref recovery")
+	}
+}
+
+func TestPreUpgradeLockedBlockErrorsRefAndLegacyCounterMigration(t *testing.T) {
+	cfg := defaultGarageConfig()
+	cfg.Alarm.Enabled = boolPtr(true)
+	sink := newFakeAlarmSink()
+	base := time.Date(2026, 12, 14, 20, 0, 0, 0, time.UTC)
+
+	// Pre-upgrade health.db state: non-zero legacy counters and a locked garage_block_errors_ref alarm.
+	sink.counters[legacyCorruptionCountKey] = 33
+	sink.counters[legacyScrubCountKey] = 666
+	sink.counters[legacyBlockErrRefCountKey] = 2
+	sink.locked[blockErrorsRefService] = true
+
+	// First post-upgrade tick with unchanged counters migrates cleanly, deletes legacy keys, and clears stale lock.
+	d1 := &GarageHealthData{
+		checkedAt:   base,
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: 33},
+		Workers:     &WorkerSummary{Total: 5, Scrub: &ScrubWorkerInfo{State: "idle", PersistentErrors: 666}},
+		BlockErrors: &BlockErrorSummary{Total: 2, Referenced: 2},
+	}
+	evaluateAlarms(d1, cfg, sink)
+	if !d1.IsHealthy || len(sink.downs) != 0 {
+		t.Fatalf("legacy migration with flat counters must stay healthy with 0 downs, healthy=%v downs=%+v", d1.IsHealthy, sink.downs)
+	}
+	up, ok := sink.findUp(blockErrorsRefService)
+	if !ok || !strings.Contains(up.message, "current=2") {
+		t.Fatalf("expected pre-upgrade locked garage_block_errors_ref cleared via localUp, got %+v, ok=%v", up, ok)
+	}
+	if sink.AlarmLocked(blockErrorsRefService) {
+		t.Fatal("garage_block_errors_ref should be unlocked after recovery")
+	}
+	for _, legacyKey := range []string{legacyCorruptionCountKey, legacyScrubCountKey, legacyBlockErrRefCountKey} {
+		if _, exists := sink.counters[legacyKey]; exists {
+			t.Errorf("legacy key %q was not deleted after migration", legacyKey)
+		}
+	}
+
+	// Next tick with +1 on each signal alerts using migrated baselines (33->34, 666->667, 2->3).
+	sink.downs = nil
+	sink.ups = nil
+	d2 := &GarageHealthData{
+		checkedAt:   base.Add(5 * time.Minute),
+		Service:     ServiceStatus{Name: "garage.service", Active: true},
+		HealthAPI:   HealthAPIStatus{Reachable: true, StatusCode: 200, Status: "ok"},
+		Metrics:     &PrometheusMetrics{Available: true, BlockCorruptionCounter: 34},
+		Workers:     &WorkerSummary{Total: 5, Scrub: &ScrubWorkerInfo{State: "busy", PersistentErrors: 667}},
+		BlockErrors: &BlockErrorSummary{Total: 3, Referenced: 3},
+	}
+	evaluateAlarms(d2, cfg, sink)
+	if d2.IsHealthy {
+		t.Fatal("post-migration increments must mark unhealthy")
+	}
+	cInt, ok := sink.findDown(blockIntegrityService)
+	if !ok || !strings.Contains(cInt.message, "corruption=+1 (33->34)") || !strings.Contains(cInt.message, "scrub_persistent=+1 (666->667)") {
+		t.Fatalf("expected migrated baselines 33->34 and 666->667, got %+v, ok=%v", cInt, ok)
+	}
+	cRef, ok := sink.findDown(blockErrorsRefService)
+	if !ok || !strings.Contains(cRef.message, "+1 (prev=2, current=3)") {
+		t.Fatalf("expected migrated block_errors_ref baseline 2->3, got %+v, ok=%v", cRef, ok)
 	}
 }
 

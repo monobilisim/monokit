@@ -30,6 +30,9 @@ garage:
     rpc_conn_warn: 1000
     resync_queue_warn: 0
     worker_consecutive_errors_warn: 5
+    counter_digest_minutes: 60
+    counter_quiet_recovery_minutes: 60
+    counter_burst_crit: 10
 
   bucket_ignore: []
 

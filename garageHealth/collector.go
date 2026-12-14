@@ -373,12 +373,27 @@ func collectMediumTierAPI(ctx context.Context, client *AdminClient, cfg GarageCo
 		rawNodes = statusResp.Nodes
 		versionSet := make(map[string]struct{})
 		for _, n := range statusResp.Nodes {
+			var roleSummary *NodeRoleSummary
+			if n.Role != nil {
+				var capCopy *uint64
+				if n.Role.Capacity != nil {
+					v := *n.Role.Capacity
+					capCopy = &v
+				}
+				roleSummary = &NodeRoleSummary{
+					Zone:     n.Role.Zone,
+					Capacity: capCopy,
+					Tags:     append([]string(nil), n.Role.Tags...),
+				}
+			}
 			ns := NodeSummary{
 				ID:              n.ID,
 				Hostname:        n.Hostname,
 				GarageVersion:   n.GarageVersion,
 				IsUp:            n.IsUp,
 				Draining:        n.Draining,
+				Role:            roleSummary,
+				IsStorage:       n.isStorageNode(),
 				LastSeenSecsAgo: n.LastSeenSecsAgo,
 				ResyncQueueLen:  n.ResyncQueueLen,
 			}

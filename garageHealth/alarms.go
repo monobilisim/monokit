@@ -3,6 +3,7 @@
 package garageHealth
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -37,6 +38,8 @@ var retiredAlarmKeys = []string{
 	"garage_cluster_layout",
 	"garage_multipart_uploads",
 	"garage_block_errors_unref",
+	"garage_block_corruption",
+	"garage_scrub_errors",
 	"garage_workers",
 	"garage_rpc_conn",
 	"garage_resync_queue",
@@ -57,6 +60,8 @@ type alarmEvalResult struct {
 type AlarmSink interface {
 	AlarmDown(identifier, service, message string, noInterval bool, interval float64)
 	AlarmUp(identifier, service, message string, noInterval bool, upInterval float64)
+	AlarmLocked(service string) bool
+	DeliveryEnabled() bool
 	ClearAlarmState(service string)
 	IssueCheckDown(service, subject, message string)
 	IssueCheckDownOnIncrease(service, subject, createMessage, updateMessage, partition string, currentPct float64)
@@ -69,7 +74,9 @@ type AlarmSink interface {
 	GetState(key string) bool
 	SetState(key string, active bool)
 	GetCounter(key string) (float64, bool)
-	SetCounter(key string, val float64)
+	GetJSON(key string) (string, bool)
+	SetJSON(key, val string)
+	DeleteKey(key string)
 }
 
 type defaultAlarmSink struct{}
@@ -88,6 +95,22 @@ func (defaultAlarmSink) AlarmUp(identifier, service, message string, noInterval 
 		return
 	}
 	common.AlarmCheckUpAsWithInterval(identifier, service, message, noInterval, upInterval)
+}
+
+func (defaultAlarmSink) AlarmLocked(service string) bool {
+	return common.AlarmLocked(service)
+}
+
+func (defaultAlarmSink) DeliveryEnabled() bool {
+	if !common.Config.Alarm.Enabled {
+		return false
+	}
+	for _, u := range common.Config.Alarm.Webhook_urls {
+		if strings.TrimSpace(u) != "" {
+			return true
+		}
+	}
+	return common.Config.Alarm.SMTP.Enabled
 }
 
 func (defaultAlarmSink) ClearAlarmState(service string) {
@@ -151,8 +174,20 @@ func (defaultAlarmSink) GetCounter(key string) (float64, bool) {
 	return v, true
 }
 
-func (defaultAlarmSink) SetCounter(key string, val float64) {
-	_ = healthdb.PutJSON(healthDBModule, key, strconv.FormatFloat(val, 'f', -1, 64), nil, time.Now())
+func (defaultAlarmSink) GetJSON(key string) (string, bool) {
+	raw, _, _, found, err := healthdb.GetJSON(healthDBModule, key)
+	if err != nil || !found || raw == "" {
+		return "", false
+	}
+	return raw, true
+}
+
+func (defaultAlarmSink) SetJSON(key, val string) {
+	_ = healthdb.PutJSON(healthDBModule, key, val, nil, time.Now())
+}
+
+func (defaultAlarmSink) DeleteKey(key string) {
+	_ = healthdb.Delete(healthDBModule, key)
 }
 
 func electLeader(role, selfNodeID string, nodes []NodeResp) (bool, bool, string) {
@@ -172,17 +207,27 @@ func electLeader(role, selfNodeID string, nodes []NodeResp) (bool, bool, string)
 		return true, true, leaderID
 	}
 
-	var upIDs []string
+	var storageUpIDs []string
+	var fallbackUpIDs []string
 	for _, n := range nodes {
-		if n.IsUp && n.ID != "" {
-			upIDs = append(upIDs, n.ID)
+		if !n.IsUp || n.ID == "" {
+			continue
+		}
+		if n.isStorageNode() {
+			storageUpIDs = append(storageUpIDs, n.ID)
+		} else {
+			fallbackUpIDs = append(fallbackUpIDs, n.ID)
 		}
 	}
-	if len(upIDs) == 0 {
+	candidates := storageUpIDs
+	if len(candidates) == 0 {
+		candidates = fallbackUpIDs
+	}
+	if len(candidates) == 0 {
 		return false, false, ""
 	}
-	sort.Strings(upIDs)
-	leaderID := upIDs[0]
+	sort.Strings(candidates)
+	leaderID := candidates[0]
 	return selfNodeID != "" && selfNodeID == leaderID, false, leaderID
 }
 
@@ -332,18 +377,24 @@ func evaluateAlarmsWithScope(data *GarageHealthData, cfg GarageConfig, sink Alar
 		svc := "garage_disk_" + d.Role + "_" + sanitizeKey(d.Path)
 		if !d.Accessible {
 			healthy = false
-			// Immediate alarm so an EIO / XFS shutdown on a single data disk is never delayed.
-			localDown(svc, fmt.Sprintf("[CRITICAL] Garage %s directory %s inaccessible: %s", d.Role, d.Path, d.Error), true)
+			// interval=0 fires immediately on first EIO and locks via common/alarm instead of re-sending every minute.
+			if enabled {
+				sink.AlarmDown("", svc, fmt.Sprintf("[CRITICAL] Garage %s directory %s inaccessible: %s", d.Role, d.Path, d.Error), false, 0)
+			}
 		} else {
 			localUp(svc, fmt.Sprintf("Garage %s directory %s is accessible", d.Role, d.Path), false)
 		}
 	}
 
 	var res alarmEvalResult
+	now := data.checkedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
 
 	// Medium tier alarms only update when fresh API data was fetched (avoiding false recoveries on cache/backpressure).
 	if scope.apiFresh {
-		res.apiUnhealthy = evaluateMediumTierAlarms(data, cfg, sink, localDown, localUp, clusterDown, clusterUp)
+		res.apiUnhealthy = evaluateMediumTierAlarms(data, cfg, enabled, now, sink, localDown, localUp, clusterDown, clusterUp)
 		if res.apiUnhealthy {
 			healthy = false
 		}
@@ -367,9 +418,497 @@ func evaluateAlarmsWithScope(data *GarageHealthData, cfg GarageConfig, sink Alar
 	return res
 }
 
+const (
+	blockIntegrityService     = "garage_block_integrity"
+	blockErrorsRefService     = "garage_block_errors_ref"
+	blockIntegrityStateKey    = "incident:block_integrity"
+	blockErrorsRefStateKey    = "incident:block_errors_ref"
+	clusterHealthLevelKey     = "state:cluster_health_level"
+	legacyCorruptionCountKey  = "counter:block_corruption"
+	legacyScrubCountKey       = "counter:scrub_persistent_errors"
+	legacyBlockErrRefCountKey = "counter:block_errors_ref"
+)
+
+type blockIntegrityState struct {
+	HasCorruption      bool      `json:"has_corruption,omitempty"`
+	LastCorr           float64   `json:"last_corr,omitempty"`
+	HasScrub           bool      `json:"has_scrub,omitempty"`
+	LastScrub          int64     `json:"last_scrub,omitempty"`
+	Active             bool      `json:"active,omitempty"`
+	IncidentStart      time.Time `json:"incident_start,omitempty"`
+	LastIncAt          time.Time `json:"last_inc_at,omitempty"`
+	LastNotifiedAt     time.Time `json:"last_notified_at,omitempty"`
+	EscalatedCritical  bool      `json:"escalated_critical,omitempty"`
+	TotalCorrDelta     float64   `json:"total_corr_delta,omitempty"`
+	TotalScrubDelta    int64     `json:"total_scrub_delta,omitempty"`
+	PendingCorrDelta   float64   `json:"pending_corr_delta,omitempty"`
+	PendingScrubDelta  int64     `json:"pending_scrub_delta,omitempty"`
+	PendingCorrRestart bool      `json:"pending_corr_restart,omitempty"`
+	NotifiedCorr       float64   `json:"notified_corr,omitempty"`
+	HasNotifiedCorr    bool      `json:"has_notified_corr,omitempty"`
+	NotifiedScrub      int64     `json:"notified_scrub,omitempty"`
+	HasNotifiedScrub   bool      `json:"has_notified_scrub,omitempty"`
+}
+
+type blockErrorsRefState struct {
+	HasBaseline    bool      `json:"has_baseline,omitempty"`
+	LastCount      int       `json:"last_count,omitempty"`
+	NotifiedCount  int       `json:"notified_count,omitempty"`
+	Active         bool      `json:"active,omitempty"`
+	IncidentStart  time.Time `json:"incident_start,omitempty"`
+	LastIncAt      time.Time `json:"last_inc_at,omitempty"`
+	LastNotifiedAt time.Time `json:"last_notified_at,omitempty"`
+	TotalDelta     int       `json:"total_delta,omitempty"`
+	PendingDelta   int       `json:"pending_delta,omitempty"`
+}
+
+func counterDigestMinutes(cfg GarageConfig) int {
+	if cfg.Garage.Thresholds.CounterDigestMinutes > 0 {
+		return cfg.Garage.Thresholds.CounterDigestMinutes
+	}
+	return 60
+}
+
+func counterQuietRecoveryMinutes(cfg GarageConfig) int {
+	if cfg.Garage.Thresholds.CounterQuietRecoveryMinutes > 0 {
+		return cfg.Garage.Thresholds.CounterQuietRecoveryMinutes
+	}
+	return 60
+}
+
+func counterBurstCrit(cfg GarageConfig) int64 {
+	if cfg.Garage.Thresholds.CounterBurstCrit > 0 {
+		return cfg.Garage.Thresholds.CounterBurstCrit
+	}
+	return 10
+}
+
+func loadBlockIntegrityState(sink AlarmSink) (blockIntegrityState, []string) {
+	var st blockIntegrityState
+	if raw, ok := sink.GetJSON(blockIntegrityStateKey); ok {
+		if err := json.Unmarshal([]byte(raw), &st); err == nil {
+			return st, nil
+		}
+	}
+	var migrated []string
+	if prev, ok := sink.GetCounter(legacyCorruptionCountKey); ok {
+		st.HasCorruption = true
+		st.LastCorr = prev
+		st.NotifiedCorr = prev
+		st.HasNotifiedCorr = true
+		migrated = append(migrated, legacyCorruptionCountKey)
+	}
+	if prev, ok := sink.GetCounter(legacyScrubCountKey); ok {
+		st.HasScrub = true
+		st.LastScrub = int64(prev)
+		st.NotifiedScrub = int64(prev)
+		st.HasNotifiedScrub = true
+		migrated = append(migrated, legacyScrubCountKey)
+	}
+	return st, migrated
+}
+
+func saveBlockIntegrityState(sink AlarmSink, st blockIntegrityState, migrated []string) {
+	if b, err := json.Marshal(st); err == nil {
+		sink.SetJSON(blockIntegrityStateKey, string(b))
+		for _, k := range migrated {
+			sink.DeleteKey(k)
+		}
+	}
+}
+
+func loadBlockErrorsRefState(sink AlarmSink) (blockErrorsRefState, []string) {
+	var st blockErrorsRefState
+	if raw, ok := sink.GetJSON(blockErrorsRefStateKey); ok {
+		if err := json.Unmarshal([]byte(raw), &st); err == nil {
+			return st, nil
+		}
+	}
+	var migrated []string
+	if prev, ok := sink.GetCounter(legacyBlockErrRefCountKey); ok {
+		st.HasBaseline = true
+		st.LastCount = int(prev)
+		st.NotifiedCount = int(prev)
+		migrated = append(migrated, legacyBlockErrRefCountKey)
+	}
+	return st, migrated
+}
+
+func saveBlockErrorsRefState(sink AlarmSink, st blockErrorsRefState, migrated []string) {
+	if b, err := json.Marshal(st); err == nil {
+		sink.SetJSON(blockErrorsRefStateKey, string(b))
+		for _, k := range migrated {
+			sink.DeleteKey(k)
+		}
+	}
+}
+
+// Use max instead of sum because a single corrupt block during scrub increments both counters together.
+func maxIntegrityDelta(corr float64, scrub int64) int64 {
+	c := int64(math.Round(corr))
+	if c > scrub {
+		return c
+	}
+	return scrub
+}
+
+func formatBlockIntegrityMessage(st blockIntegrityState, level, header string, includeTotals bool) string {
+	var parts []string
+	if st.PendingCorrDelta > 0 {
+		var detail string
+		if st.PendingCorrRestart {
+			if math.Round(st.PendingCorrDelta) == math.Round(st.LastCorr) {
+				detail = fmt.Sprintf("0->%.0f after restart", st.LastCorr)
+			} else {
+				detail = fmt.Sprintf("current=%.0f, after restart", st.LastCorr)
+			}
+		} else if st.HasNotifiedCorr && math.Round(st.LastCorr-st.NotifiedCorr) == math.Round(st.PendingCorrDelta) {
+			detail = fmt.Sprintf("%.0f->%.0f", st.NotifiedCorr, st.LastCorr)
+		} else {
+			detail = fmt.Sprintf("current=%.0f", st.LastCorr)
+		}
+		if includeTotals && st.TotalCorrDelta > st.PendingCorrDelta {
+			detail += fmt.Sprintf(", incident total +%.0f", st.TotalCorrDelta)
+		}
+		parts = append(parts, fmt.Sprintf("corruption=+%.0f (%s)", st.PendingCorrDelta, detail))
+	}
+	if st.PendingScrubDelta > 0 {
+		var detail string
+		if st.HasNotifiedScrub && st.LastScrub-st.NotifiedScrub == st.PendingScrubDelta {
+			detail = fmt.Sprintf("%d->%d", st.NotifiedScrub, st.LastScrub)
+		} else {
+			detail = fmt.Sprintf("current=%d", st.LastScrub)
+		}
+		if includeTotals && st.TotalScrubDelta > st.PendingScrubDelta {
+			detail += fmt.Sprintf(", incident total +%d", st.TotalScrubDelta)
+		}
+		parts = append(parts, fmt.Sprintf("scrub_persistent=+%d (%s)", st.PendingScrubDelta, detail))
+	}
+	return fmt.Sprintf("[%s] %s: %s", level, header, strings.Join(parts, ", "))
+}
+
+func formatBlockIntegrityRecovery(st blockIntegrityState, quietMins int) string {
+	var parts []string
+	if st.TotalCorrDelta > 0 {
+		parts = append(parts, fmt.Sprintf("corruption=+%.0f (current=%.0f)", st.TotalCorrDelta, st.LastCorr))
+	}
+	if st.TotalScrubDelta > 0 {
+		parts = append(parts, fmt.Sprintf("scrub_persistent=+%d (current=%d)", st.TotalScrubDelta, st.LastScrub))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("No new Garage block integrity errors for %dm", quietMins)
+	}
+	return fmt.Sprintf("No new Garage block integrity errors for %dm (incident total: %s)", quietMins, strings.Join(parts, ", "))
+}
+
+func evaluateBlockIntegrityAlarm(
+	data *GarageHealthData,
+	cfg GarageConfig,
+	enabled bool,
+	now time.Time,
+	sink AlarmSink,
+	localDown, localUp func(service, msg string, noInterval bool),
+) bool {
+	corrAvail := data.Metrics != nil && data.Metrics.Available
+	scrubAvail := data.Workers != nil && data.Workers.Error == "" && data.Workers.Scrub != nil
+	if !corrAvail && !scrubAvail {
+		st, _ := loadBlockIntegrityState(sink)
+		return st.Active
+	}
+
+	st, migrated := loadBlockIntegrityState(sink)
+	var tickCorrDelta float64
+	var tickScrubDelta int64
+
+	if corrAvail {
+		current := data.Metrics.BlockCorruptionCounter
+		switch {
+		case !st.HasCorruption:
+			st.HasCorruption = true
+			st.LastCorr = current
+			st.NotifiedCorr = current
+			st.HasNotifiedCorr = true
+		case current > st.LastCorr:
+			tickCorrDelta = current - st.LastCorr
+			st.LastCorr = current
+		case current < st.LastCorr:
+			st.LastCorr = current
+			if current > 0 {
+				tickCorrDelta = current
+				st.PendingCorrRestart = true
+			} else if !st.Active {
+				st.NotifiedCorr = 0
+				st.HasNotifiedCorr = true
+			} else {
+				st.PendingCorrRestart = true
+			}
+		}
+	}
+
+	if scrubAvail {
+		current := data.Workers.Scrub.PersistentErrors
+		switch {
+		case !st.HasScrub:
+			st.HasScrub = true
+			st.LastScrub = current
+			st.NotifiedScrub = current
+			st.HasNotifiedScrub = true
+		case current > st.LastScrub:
+			tickScrubDelta = current - st.LastScrub
+			st.LastScrub = current
+		case current < st.LastScrub:
+			// Scrub persistentErrors drops when repaired or a new cycle resets it; do not alarm on decrease.
+			st.LastScrub = current
+			if !st.Active {
+				st.NotifiedScrub = current
+				st.HasNotifiedScrub = true
+			}
+		}
+	}
+
+	hasTickIncrease := tickCorrDelta > 0 || tickScrubDelta > 0
+	if !enabled || !sink.DeliveryEnabled() {
+		st.Active = false
+		st.IncidentStart = time.Time{}
+		st.LastIncAt = time.Time{}
+		st.LastNotifiedAt = time.Time{}
+		st.EscalatedCritical = false
+		st.TotalCorrDelta = 0
+		st.TotalScrubDelta = 0
+		st.PendingCorrDelta = 0
+		st.PendingScrubDelta = 0
+		st.PendingCorrRestart = false
+		if st.HasCorruption {
+			st.NotifiedCorr = st.LastCorr
+			st.HasNotifiedCorr = true
+		}
+		if st.HasScrub {
+			st.NotifiedScrub = st.LastScrub
+			st.HasNotifiedScrub = true
+		}
+		saveBlockIntegrityState(sink, st, migrated)
+		return hasTickIncrease
+	}
+
+	if hasTickIncrease {
+		if !st.Active {
+			st.Active = true
+			st.IncidentStart = now
+		}
+		st.LastIncAt = now
+		st.TotalCorrDelta += tickCorrDelta
+		st.TotalScrubDelta += tickScrubDelta
+		st.PendingCorrDelta += tickCorrDelta
+		st.PendingScrubDelta += tickScrubDelta
+	}
+
+	if !st.Active {
+		saveBlockIntegrityState(sink, st, migrated)
+		return false
+	}
+
+	digestMins := counterDigestMinutes(cfg)
+	quietMins := counterQuietRecoveryMinutes(cfg)
+	burstCrit := counterBurstCrit(cfg)
+	digestInterval := time.Duration(digestMins) * time.Minute
+	quietInterval := time.Duration(quietMins) * time.Minute
+
+	hasPending := st.PendingCorrDelta > 0 || st.PendingScrubDelta > 0
+	incidentDelta := maxIntegrityDelta(st.TotalCorrDelta, st.TotalScrubDelta)
+	pendingDelta := maxIntegrityDelta(st.PendingCorrDelta, st.PendingScrubDelta)
+
+	commitDelivered := func(escalated bool) {
+		st.LastNotifiedAt = now
+		if escalated {
+			st.EscalatedCritical = true
+		}
+		st.PendingCorrDelta = 0
+		st.PendingScrubDelta = 0
+		st.PendingCorrRestart = false
+		if st.HasCorruption {
+			st.NotifiedCorr = st.LastCorr
+			st.HasNotifiedCorr = true
+		}
+		if st.HasScrub {
+			st.NotifiedScrub = st.LastScrub
+			st.HasNotifiedScrub = true
+		}
+	}
+
+	switch {
+	case st.LastNotifiedAt.IsZero() && hasPending:
+		isCrit := incidentDelta >= burstCrit || pendingDelta >= burstCrit
+		level := "WARNING"
+		header := "Garage block integrity errors increased"
+		if isCrit {
+			level = "CRITICAL"
+			header = "Garage block integrity burst detected"
+		}
+		localDown(blockIntegrityService, formatBlockIntegrityMessage(st, level, header, false), true)
+		if sink.AlarmLocked(blockIntegrityService) {
+			commitDelivered(isCrit)
+		}
+	case !st.LastNotifiedAt.IsZero() && !st.EscalatedCritical && incidentDelta >= burstCrit && hasPending:
+		localDown(blockIntegrityService, formatBlockIntegrityMessage(st, "CRITICAL", "Garage block integrity burst threshold reached", true), true)
+		if sink.AlarmLocked(blockIntegrityService) {
+			commitDelivered(true)
+		}
+	case !st.LastNotifiedAt.IsZero() && hasPending && now.Sub(st.LastNotifiedAt) >= digestInterval:
+		level := "WARNING"
+		if st.EscalatedCritical {
+			level = "CRITICAL"
+		}
+		header := fmt.Sprintf("Garage block integrity digest (%dm)", digestMins)
+		localDown(blockIntegrityService, formatBlockIntegrityMessage(st, level, header, true), true)
+		if sink.AlarmLocked(blockIntegrityService) {
+			commitDelivered(st.EscalatedCritical)
+		}
+	case !st.LastNotifiedAt.IsZero() && now.Sub(st.LastIncAt) >= quietInterval:
+		localUp(blockIntegrityService, formatBlockIntegrityRecovery(st, quietMins), true)
+		if !sink.AlarmLocked(blockIntegrityService) {
+			st.Active = false
+			st.IncidentStart = time.Time{}
+			st.LastIncAt = time.Time{}
+			st.LastNotifiedAt = time.Time{}
+			st.EscalatedCritical = false
+			st.TotalCorrDelta = 0
+			st.TotalScrubDelta = 0
+			st.PendingCorrDelta = 0
+			st.PendingScrubDelta = 0
+			st.PendingCorrRestart = false
+			if st.HasCorruption {
+				st.NotifiedCorr = st.LastCorr
+				st.HasNotifiedCorr = true
+			}
+			if st.HasScrub {
+				st.NotifiedScrub = st.LastScrub
+				st.HasNotifiedScrub = true
+			}
+			saveBlockIntegrityState(sink, st, migrated)
+			return false
+		}
+	}
+
+	saveBlockIntegrityState(sink, st, migrated)
+	return true
+}
+
+func evaluateBlockErrorsRefAlarm(
+	data *GarageHealthData,
+	cfg GarageConfig,
+	enabled bool,
+	now time.Time,
+	sink AlarmSink,
+	localDown, localUp func(service, msg string, noInterval bool),
+) bool {
+	if data.BlockErrors == nil || data.BlockErrors.Error != "" {
+		st, _ := loadBlockErrorsRefState(sink)
+		return st.Active
+	}
+
+	st, migrated := loadBlockErrorsRefState(sink)
+	current := data.BlockErrors.Referenced
+	tickDelta := 0
+
+	switch {
+	case !st.HasBaseline:
+		st.HasBaseline = true
+		st.LastCount = current
+		st.NotifiedCount = current
+	case current > st.LastCount:
+		tickDelta = current - st.LastCount
+		st.LastCount = current
+	case current < st.LastCount:
+		st.LastCount = current
+		if !st.Active {
+			st.NotifiedCount = current
+		}
+	}
+
+	if !enabled || !sink.DeliveryEnabled() {
+		st.Active = false
+		st.IncidentStart = time.Time{}
+		st.LastIncAt = time.Time{}
+		st.LastNotifiedAt = time.Time{}
+		st.TotalDelta = 0
+		st.PendingDelta = 0
+		st.NotifiedCount = st.LastCount
+		saveBlockErrorsRefState(sink, st, migrated)
+		return tickDelta > 0
+	}
+
+	if tickDelta > 0 {
+		if !st.Active {
+			st.Active = true
+			st.IncidentStart = now
+		}
+		st.LastIncAt = now
+		st.TotalDelta += tickDelta
+		st.PendingDelta += tickDelta
+	}
+
+	if !st.Active {
+		// Clear a pre-upgrade alarm lock when no new incident is active.
+		if sink.AlarmLocked(blockErrorsRefService) {
+			localUp(blockErrorsRefService, fmt.Sprintf("No new Garage referenced block errors (current=%d)", st.LastCount), true)
+		}
+		saveBlockErrorsRefState(sink, st, migrated)
+		return false
+	}
+
+	digestMins := counterDigestMinutes(cfg)
+	quietMins := counterQuietRecoveryMinutes(cfg)
+	digestInterval := time.Duration(digestMins) * time.Minute
+	quietInterval := time.Duration(quietMins) * time.Minute
+
+	switch {
+	case st.LastNotifiedAt.IsZero() && st.PendingDelta > 0:
+		msg := fmt.Sprintf("[CRITICAL] Garage referenced block errors increased by +%d (prev=%d, current=%d)", st.PendingDelta, st.NotifiedCount, st.LastCount)
+		if st.LastCount-st.NotifiedCount != st.PendingDelta {
+			msg = fmt.Sprintf("[CRITICAL] Garage referenced block errors increased by +%d (current=%d)", st.PendingDelta, st.LastCount)
+		}
+		localDown(blockErrorsRefService, msg, true)
+		if sink.AlarmLocked(blockErrorsRefService) {
+			st.LastNotifiedAt = now
+			st.NotifiedCount = st.LastCount
+			st.PendingDelta = 0
+		}
+	case !st.LastNotifiedAt.IsZero() && st.PendingDelta > 0 && now.Sub(st.LastNotifiedAt) >= digestInterval:
+		msg := fmt.Sprintf("[CRITICAL] Garage referenced block errors digest (%dm): +%d (prev=%d, current=%d, incident total +%d)", digestMins, st.PendingDelta, st.NotifiedCount, st.LastCount, st.TotalDelta)
+		if st.LastCount-st.NotifiedCount != st.PendingDelta {
+			msg = fmt.Sprintf("[CRITICAL] Garage referenced block errors digest (%dm): +%d (current=%d, incident total +%d)", digestMins, st.PendingDelta, st.LastCount, st.TotalDelta)
+		}
+		localDown(blockErrorsRefService, msg, true)
+		if sink.AlarmLocked(blockErrorsRefService) {
+			st.LastNotifiedAt = now
+			st.NotifiedCount = st.LastCount
+			st.PendingDelta = 0
+		}
+	case !st.LastNotifiedAt.IsZero() && now.Sub(st.LastIncAt) >= quietInterval:
+		msg := fmt.Sprintf("No new Garage referenced block errors for %dm (incident total +%d, current=%d)", quietMins, st.TotalDelta, st.LastCount)
+		localUp(blockErrorsRefService, msg, true)
+		if !sink.AlarmLocked(blockErrorsRefService) {
+			st.Active = false
+			st.IncidentStart = time.Time{}
+			st.LastIncAt = time.Time{}
+			st.LastNotifiedAt = time.Time{}
+			st.TotalDelta = 0
+			st.PendingDelta = 0
+			st.NotifiedCount = st.LastCount
+			saveBlockErrorsRefState(sink, st, migrated)
+			return false
+		}
+	}
+
+	saveBlockErrorsRefState(sink, st, migrated)
+	return true
+}
+
 func evaluateMediumTierAlarms(
 	data *GarageHealthData,
 	cfg GarageConfig,
+	enabled bool,
+	now time.Time,
 	sink AlarmSink,
 	localDown, localUp func(service, msg string, noInterval bool),
 	clusterDown, clusterUp func(service, msg string, noInterval bool),
@@ -383,78 +922,12 @@ func evaluateMediumTierAlarms(
 		localUp("garage_admin_api", "Garage Admin API endpoints are reachable", false)
 	}
 
-	if data.BlockErrors != nil && data.BlockErrors.Error == "" {
-		const refErrCounterKey = "counter:block_errors_ref"
-		current := float64(data.BlockErrors.Referenced)
-		prev, found := sink.GetCounter(refErrCounterKey)
-		switch {
-		case !found:
-			sink.SetCounter(refErrCounterKey, current)
-			localUp("garage_block_errors_ref", fmt.Sprintf("No new Garage referenced block errors (count=%d)", data.BlockErrors.Referenced), false)
-		case current > prev:
-			hasUnhealthy = true
-			sink.SetCounter(refErrCounterKey, current)
-			// Immediate alarm (noInterval=true) because advancing the baseline makes the next tick see delta=0.
-			localDown("garage_block_errors_ref", fmt.Sprintf("[CRITICAL] Garage referenced block errors increased by +%.0f (prev=%.0f, current=%.0f)", current-prev, prev, current), true)
-		case current < prev:
-			sink.SetCounter(refErrCounterKey, current)
-			localUp("garage_block_errors_ref", fmt.Sprintf("No new Garage referenced block errors (count=%d)", data.BlockErrors.Referenced), false)
-		default:
-			localUp("garage_block_errors_ref", fmt.Sprintf("No new Garage referenced block errors (count=%d)", data.BlockErrors.Referenced), false)
-		}
+	if evaluateBlockErrorsRefAlarm(data, cfg, enabled, now, sink, localDown, localUp) {
+		hasUnhealthy = true
 	}
 
-	if data.Metrics != nil && data.Metrics.Available {
-		const corruptionCounterKey = "counter:block_corruption"
-		current := data.Metrics.BlockCorruptionCounter
-		prev, found := sink.GetCounter(corruptionCounterKey)
-		switch {
-		case !found:
-			// Cumulative counter across process uptime: seed baseline on first read to avoid historical noise.
-			sink.SetCounter(corruptionCounterKey, current)
-			localUp("garage_block_corruption", fmt.Sprintf("No new Garage block corruptions (counter=%.0f)", current), false)
-		case current > prev:
-			hasUnhealthy = true
-			sink.SetCounter(corruptionCounterKey, current)
-			localDown("garage_block_corruption", fmt.Sprintf("[CRITICAL] Garage block corruption counter increased by %.0f (prev=%.0f, current=%.0f)", current-prev, prev, current), true)
-		case current < prev:
-			sink.SetCounter(corruptionCounterKey, current)
-			if current > 0 {
-				hasUnhealthy = true
-				localDown("garage_block_corruption", fmt.Sprintf("[CRITICAL] Garage block corruption counter increased by %.0f (prev=0, current=%.0f)", current, current), true)
-			} else {
-				localUp("garage_block_corruption", "No new Garage block corruptions (counter=0)", false)
-			}
-		default:
-			localUp("garage_block_corruption", fmt.Sprintf("No new Garage block corruptions (counter=%.0f)", current), false)
-		}
-	}
-
-	if data.Workers != nil && data.Workers.Error == "" && data.Workers.Scrub != nil {
-		const scrubCounterKey = "counter:scrub_persistent_errors"
-		current := data.Workers.Scrub.PersistentErrors
-		prevFloat, found := sink.GetCounter(scrubCounterKey)
-		prev := int64(prevFloat)
-		switch {
-		case !found:
-			sink.SetCounter(scrubCounterKey, float64(current))
-			localUp("garage_scrub_errors", fmt.Sprintf("No new Garage scrub errors (persistentErrors=%d)", current), false)
-		case current > prev:
-			hasUnhealthy = true
-			sink.SetCounter(scrubCounterKey, float64(current))
-			// Immediate alarm (noInterval=true) because advancing the baseline makes the next tick see delta=0.
-			localDown("garage_scrub_errors", fmt.Sprintf("[CRITICAL] Garage scrub persistentErrors increased by +%d (%d -> %d)", current-prev, prev, current), true)
-		case current < prev:
-			sink.SetCounter(scrubCounterKey, float64(current))
-			if current > 0 {
-				hasUnhealthy = true
-				localDown("garage_scrub_errors", fmt.Sprintf("[CRITICAL] Garage scrub persistentErrors increased by +%d (0 -> %d)", current, current), true)
-			} else {
-				localUp("garage_scrub_errors", "No new Garage scrub errors (persistentErrors=0)", false)
-			}
-		default:
-			localUp("garage_scrub_errors", fmt.Sprintf("No new Garage scrub errors (persistentErrors=%d)", current), false)
-		}
+	if evaluateBlockIntegrityAlarm(data, cfg, enabled, now, sink, localDown, localUp) {
+		hasUnhealthy = true
 	}
 
 	if !data.IsLeader {
@@ -465,32 +938,33 @@ func evaluateMediumTierAlarms(
 			for _, key := range clusterAlarmKeys {
 				sink.ClearAlarmState(key)
 			}
+			sink.DeleteKey(clusterHealthLevelKey)
 		}
 		return hasUnhealthy
 	}
 
-	if data.Cluster != nil && (data.Cluster.Health != nil || len(data.Cluster.Nodes) > 0) {
+	// Skip cluster health evaluation when GetClusterHealth failed because garage_admin_api already covers it.
+	if data.Cluster != nil && data.Cluster.Health != nil {
+		ch := data.Cluster.Health
 		var problems []string
 		critical := false
 
-		if ch := data.Cluster.Health; ch != nil {
-			if ch.Status != "healthy" {
-				problems = append(problems, fmt.Sprintf("status=%s", ch.Status))
-				if ch.Status == "unavailable" {
-					critical = true
-				}
-			}
-			if ch.PartitionsQuorum < ch.Partitions {
-				problems = append(problems, fmt.Sprintf("partitionsQuorum=%d/%d", ch.PartitionsQuorum, ch.Partitions))
+		if ch.Status != "healthy" {
+			problems = append(problems, fmt.Sprintf("status=%s", ch.Status))
+			if ch.Status == "unavailable" {
 				critical = true
 			}
-			if ch.PartitionsAllOk < ch.Partitions {
-				problems = append(problems, fmt.Sprintf("partitionsAllOk=%d/%d", ch.PartitionsAllOk, ch.Partitions))
-			}
-			if ch.StorageNodesUp < ch.StorageNodes {
-				problems = append(problems, fmt.Sprintf("storageNodesUp=%d/%d", ch.StorageNodesUp, ch.StorageNodes))
-				critical = true
-			}
+		}
+		if ch.PartitionsQuorum < ch.Partitions {
+			problems = append(problems, fmt.Sprintf("partitionsQuorum=%d/%d", ch.PartitionsQuorum, ch.Partitions))
+			critical = true
+		}
+		if ch.PartitionsAllOk < ch.Partitions {
+			problems = append(problems, fmt.Sprintf("partitionsAllOk=%d/%d", ch.PartitionsAllOk, ch.Partitions))
+		}
+		if ch.StorageNodesUp < ch.StorageNodes {
+			problems = append(problems, fmt.Sprintf("storageNodesUp=%d/%d", ch.StorageNodesUp, ch.StorageNodes))
+			critical = true
 		}
 
 		var downNodes []string
@@ -500,6 +974,14 @@ func evaluateMediumTierAlarms(
 				if label == "" {
 					label = shortNodeID(n.ID)
 				}
+				isStorage := n.IsStorage || (n.Role != nil && n.Role.Capacity != nil && *n.Role.Capacity > 0)
+				if isStorage {
+					critical = true
+				} else if n.Role != nil {
+					label += " [gateway]"
+				} else {
+					label += " [no-role]"
+				}
 				if n.LastSeenSecsAgo != nil {
 					downNodes = append(downNodes, fmt.Sprintf("%s (last seen %ds ago)", label, *n.LastSeenSecsAgo))
 				} else {
@@ -508,7 +990,6 @@ func evaluateMediumTierAlarms(
 			}
 		}
 		if len(downNodes) > 0 {
-			critical = true
 			problems = append(problems, "downNodes=["+strings.Join(downNodes, ", ")+"]")
 		}
 
@@ -518,11 +999,21 @@ func evaluateMediumTierAlarms(
 			if critical {
 				level = "CRITICAL"
 			}
-			clusterDown("garage_cluster_health", fmt.Sprintf("[%s] Garage cluster unhealthy: %s", level, strings.Join(problems, ", ")), false)
-		} else if ch := data.Cluster.Health; ch != nil {
-			clusterUp("garage_cluster_health", fmt.Sprintf("Garage cluster healthy (%d/%d storage nodes up, %d/%d partitions ok)", ch.StorageNodesUp, ch.StorageNodes, ch.PartitionsAllOk, ch.Partitions), false)
+			msg := fmt.Sprintf("[%s] Garage cluster unhealthy: %s", level, strings.Join(problems, ", "))
+			prevLevel, _ := sink.GetJSON(clusterHealthLevelKey)
+			// Bypass lock once when escalating a locked WARNING to CRITICAL so storage loss is never swallowed.
+			escalating := enabled && sink.AlarmLocked("garage_cluster_health") && prevLevel == "WARNING" && level == "CRITICAL"
+			clusterDown("garage_cluster_health", msg, escalating)
+			if enabled && sink.AlarmLocked("garage_cluster_health") {
+				if prevLevel == "" || (prevLevel == "WARNING" && level == "CRITICAL") {
+					sink.SetJSON(clusterHealthLevelKey, level)
+				}
+			}
 		} else {
-			clusterUp("garage_cluster_health", "All Garage cluster nodes are up", false)
+			clusterUp("garage_cluster_health", fmt.Sprintf("Garage cluster healthy (%d/%d storage nodes up, %d/%d partitions ok)", ch.StorageNodesUp, ch.StorageNodes, ch.PartitionsAllOk, ch.Partitions), false)
+			if !sink.AlarmLocked("garage_cluster_health") {
+				sink.DeleteKey(clusterHealthLevelKey)
+			}
 		}
 	}
 

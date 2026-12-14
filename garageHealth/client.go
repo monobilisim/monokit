@@ -80,16 +80,27 @@ type FreeSpaceResp struct {
 	Total     uint64 `json:"total"`
 }
 
+type NodeRoleResp struct {
+	Zone     string   `json:"zone"`
+	Capacity *uint64  `json:"capacity"`
+	Tags     []string `json:"tags"`
+}
+
 type NodeResp struct {
 	ID                string         `json:"id"`
 	Hostname          string         `json:"hostname"`
 	GarageVersion     string         `json:"garageVersion"`
 	IsUp              bool           `json:"isUp"`
 	Draining          bool           `json:"draining"`
+	Role              *NodeRoleResp  `json:"role"`
 	LastSeenSecsAgo   *int64         `json:"lastSeenSecsAgo"`
 	ResyncQueueLen    *int64         `json:"resyncQueueLen"`
 	DataPartition     *FreeSpaceResp `json:"dataPartition"`
 	MetadataPartition *FreeSpaceResp `json:"metadataPartition"`
+}
+
+func (n NodeResp) isStorageNode() bool {
+	return n.Role != nil && n.Role.Capacity != nil && *n.Role.Capacity > 0
 }
 
 type ClusterStatusResp struct {

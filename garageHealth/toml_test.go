@@ -166,6 +166,9 @@ alarm:
 	if cfg.Garage.Thresholds.RPCConnWarn != 1000 || cfg.Garage.Thresholds.BlockErrorsUnrefWarn != 10000 || cfg.Garage.Thresholds.ResyncQueueWarn != 0 || cfg.Garage.Thresholds.WorkerConsecutiveErrorsWarn != 5 {
 		t.Errorf("unexpected prod threshold defaults: %+v", cfg.Garage.Thresholds)
 	}
+	if cfg.Garage.Thresholds.CounterDigestMinutes != 60 || cfg.Garage.Thresholds.CounterQuietRecoveryMinutes != 60 || cfg.Garage.Thresholds.CounterBurstCrit != 10 {
+		t.Errorf("unexpected counter threshold defaults: %+v", cfg.Garage.Thresholds)
+	}
 	if cfg.Alarm.Enabled == nil || *cfg.Alarm.Enabled {
 		t.Errorf("Alarm.Enabled should be false")
 	}

@@ -39,7 +39,11 @@ func TestAdminClientEndpointsAndAuth(t *testing.T) {
 		case "/v2/GetClusterHealth":
 			w.Write([]byte(`{"status":"healthy","knownNodes":4,"connectedNodes":4,"storageNodes":4,"storageNodesUp":4,"partitions":256,"partitionsQuorum":256,"partitionsAllOk":256}`))
 		case "/v2/GetClusterStatus":
-			w.Write([]byte(`{"layoutVersion":12,"nodes":[{"id":"node-b","hostname":"pve91.ist2","garageVersion":"v2.6.0","isUp":true,"draining":false},{"id":"node-a","hostname":"pve91.ist1","garageVersion":"v2.6.0","isUp":true,"draining":false}]}`))
+			w.Write([]byte(`{"layoutVersion":12,"nodes":[` +
+				`{"id":"node-b","hostname":"pve91.ist2","garageVersion":"v2.6.0","isUp":true,"draining":false,"role":null},` +
+				`{"id":"node-a","hostname":"pve91.ist1","garageVersion":"v2.6.0","isUp":true,"draining":false,"role":{"zone":"ist1","capacity":120000000000000,"tags":["nvme"]}},` +
+				`{"id":"node-g","hostname":"gw.ist1","garageVersion":"v2.6.0","isUp":true,"draining":false,"role":{"zone":"ist1","capacity":null,"tags":["gw"]}}` +
+				`]}`))
 		case "/v2/GetClusterLayout":
 			w.Write([]byte(`{"version":12,"stagedRoleChanges":[]}`))
 		case "/v2/GetClusterLayoutHistory":
@@ -81,8 +85,17 @@ func TestAdminClientEndpointsAndAuth(t *testing.T) {
 	}
 
 	cs, err := client.GetClusterStatus(ctx)
-	if err != nil || len(cs.Nodes) != 2 {
+	if err != nil || len(cs.Nodes) != 3 {
 		t.Fatalf("GetClusterStatus = %+v, %v", cs, err)
+	}
+	if cs.Nodes[0].Role != nil || cs.Nodes[0].isStorageNode() {
+		t.Errorf("node-b expected role=nil non-storage, got %+v", cs.Nodes[0].Role)
+	}
+	if cs.Nodes[1].Role == nil || cs.Nodes[1].Role.Zone != "ist1" || cs.Nodes[1].Role.Capacity == nil || *cs.Nodes[1].Role.Capacity != 120000000000000 || !cs.Nodes[1].isStorageNode() {
+		t.Errorf("node-a expected storage role, got %+v", cs.Nodes[1].Role)
+	}
+	if cs.Nodes[2].Role == nil || cs.Nodes[2].Role.Capacity != nil || cs.Nodes[2].isStorageNode() {
+		t.Errorf("node-g expected gateway role (capacity=nil, non-storage), got %+v", cs.Nodes[2].Role)
 	}
 
 	cl, err := client.GetClusterLayout(ctx)
