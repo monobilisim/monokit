@@ -436,7 +436,8 @@ func GetMessageQueue() QueueStatus {
 // GetStaleLocks finds queued messages whose worker lock is older than stale_lock_minutes.
 // Postal does not retry such messages and TidyQueuedMessagesTask later deletes them, leaving the
 // message Pending forever. With unlock_stale_locks, locks of messages that were never attempted
-// (still Pending, no delivery) are released so Postal sends them once; the rest are alarmed.
+// (still Pending, no delivery) are released so Postal sends them once, and queued rows of messages that
+// already reached a final status are deleted; the rest are alarmed.
 // Postal stores timestamps in UTC.
 func GetStaleLocks() StaleLockStatus {
 	status := StaleLockStatus{ThresholdMinutes: MailHealthConfig.Postal.Stale_Lock_Minutes}
@@ -460,23 +461,33 @@ func GetStaleLocks() StaleLockStatus {
 	status.Count = len(locks)
 
 	if MailHealthConfig.Postal.Unlock_Stale_Locks && MessageDB != nil && len(locks) > 0 {
-		var unlocked []string
+		var unlocked, deleted []string
 		for _, l := range locks {
-			ok, err := unlockNeverAttempted(l)
+			action, msgStatus, err := resolveStaleLock(l)
 			if err != nil {
-				log.Error().Err(err).Int("queued_message_id", l.ID).Msg("Couldn't release stale queued message lock")
+				log.Error().Err(err).Int("queued_message_id", l.ID).Msg("Couldn't resolve stale queued message lock")
 				continue
 			}
-			if ok {
+			switch action {
+			case staleLockUnlocked:
 				unlocked = append(unlocked, fmt.Sprintf("%d (server %d, message %d)", l.ID, l.ServerID, l.MessageID))
+			case staleLockDeleted:
+				deleted = append(deleted, fmt.Sprintf("%d (server %d, message %d, %s)", l.ID, l.ServerID, l.MessageID, msgStatus))
 			}
 		}
 		status.Unlocked = len(unlocked)
-		status.Count -= status.Unlocked
+		status.Deleted = len(deleted)
+		status.Count -= status.Unlocked + status.Deleted
 		if status.Unlocked > 0 {
 			msg := fmt.Sprintf("Released %d queued message locks older than %d minutes with no delivery attempt; Postal will send them: %s",
 				status.Unlocked, status.ThresholdMinutes, strings.Join(unlocked, ", "))
 			log.Info().Int("count", status.Unlocked).Msg(msg)
+			common.Alarm("[postalHealth - "+common.Config.Identifier+"] [:info:] "+msg, "", "", false)
+		}
+		if status.Deleted > 0 {
+			msg := fmt.Sprintf("Deleted %d queued messages locked longer than %d minutes whose message already finished; nothing will be resent: %s",
+				status.Deleted, status.ThresholdMinutes, strings.Join(deleted, ", "))
+			log.Info().Int("count", status.Deleted).Msg(msg)
 			common.Alarm("[postalHealth - "+common.Config.Identifier+"] [:info:] "+msg, "", "", false)
 		}
 	}
@@ -521,10 +532,34 @@ func listStaleLocks(minutes int) ([]staleLock, error) {
 	return locks, rows.Err()
 }
 
-// unlockNeverAttempted releases a stale lock when its message is still Pending without any delivery, i.e. it
-// was never handed to an SMTP server, so sending it now can't duplicate it. The update matches the original
+// staleLockAction is what resolveStaleLock did with a stale lock.
+type staleLockAction int
+
+const (
+	staleLockKept     staleLockAction = iota // alarmed: a delivery may or may not have gone out
+	staleLockUnlocked                        // never attempted, lock released so Postal sends it once
+	staleLockDeleted                         // message already finished, leftover queued row deleted
+)
+
+// finishedMessageStatus reports whether a message status is final, i.e. Postal would have deleted its
+// queued row after this outcome and never delivers it again.
+func finishedMessageStatus(status string) bool {
+	switch status {
+	case "Sent", "HardFail", "Bounced":
+		return true
+	}
+	return false
+}
+
+// resolveStaleLock handles a stale lock without risking a duplicate send:
+//   - message still Pending without any delivery: it was never handed to an SMTP server, so the lock is
+//     released and Postal sends it once.
+//   - message already finished (finishedMessageStatus): the worker delivered it but couldn't delete the
+//     queued row (e.g. a DB error after delivery), so the row is deleted.
+//
+// Anything else (e.g. SoftFail with an attempt cut short) is kept and alarmed. Writes match the original
 // locked_by so a lock a worker took meanwhile is left alone.
-func unlockNeverAttempted(l staleLock) (bool, error) {
+func resolveStaleLock(l staleLock) (staleLockAction, string, error) {
 	db := heldDBName(l.ServerID)
 	var msgStatus string
 	var deliveries int
@@ -533,21 +568,32 @@ func unlockNeverAttempted(l staleLock) (bool, error) {
 		l.MessageID,
 	).Scan(&msgStatus, &deliveries)
 	if err == sql.ErrNoRows {
-		return false, nil
+		return staleLockKept, "", nil
 	}
 	if err != nil {
-		return false, err
-	}
-	if msgStatus != "Pending" || deliveries > 0 {
-		return false, nil
+		return staleLockKept, "", err
 	}
 
-	res, err := MainDB.Exec("UPDATE queued_messages SET locked_by = NULL, locked_at = NULL WHERE id = ? AND locked_by = ?", l.ID, l.LockedBy)
+	var query string
+	var action staleLockAction
+	switch {
+	case msgStatus == "Pending" && deliveries == 0:
+		query, action = "UPDATE queued_messages SET locked_by = NULL, locked_at = NULL WHERE id = ? AND locked_by = ?", staleLockUnlocked
+	case finishedMessageStatus(msgStatus):
+		query, action = "DELETE FROM queued_messages WHERE id = ? AND locked_by = ?", staleLockDeleted
+	default:
+		return staleLockKept, msgStatus, nil
+	}
+
+	res, err := MainDB.Exec(query, l.ID, l.LockedBy)
 	if err != nil {
-		return false, err
+		return staleLockKept, msgStatus, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return staleLockKept, msgStatus, err
+	}
+	return action, msgStatus, nil
 }
 
 // Held reason categories, derived from the details Postal writes on the message's latest Held delivery.

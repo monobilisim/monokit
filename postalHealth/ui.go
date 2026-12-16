@@ -114,6 +114,10 @@ func (data *PostalHealthData) RenderCompact() string {
 			sb.WriteString(common.SimpleStatusListItem("Unlocked (never attempted)", strconv.Itoa(data.StaleLocks.Unlocked), true))
 			sb.WriteString("\n")
 		}
+		if data.StaleLocks.Deleted > 0 {
+			sb.WriteString(common.SimpleStatusListItem("Deleted (already finished)", strconv.Itoa(data.StaleLocks.Deleted), true))
+			sb.WriteString("\n")
+		}
 	}
 
 	// Held Messages (servers with any held message only)
