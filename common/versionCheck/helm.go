@@ -39,6 +39,19 @@ var VersionCheckConfig struct {
 		Kubeconfig string   `yaml:"kubeconfig"`
 		Namespaces []string `yaml:"namespaces"`
 	} `yaml:"helm"`
+	CVE struct {
+		Disabled bool   `yaml:"disabled"`
+		APIKey   string `yaml:"api_key"`
+		MaxItems int    `yaml:"max_items"`
+	} `yaml:"cve"`
+}
+
+// loadVersionCheckConfig loads /etc/mono/versioncheck.yml when present.
+func loadVersionCheckConfig() {
+	if !common.ConfExists("versioncheck") {
+		return
+	}
+	common.ConfInit("versioncheck", &VersionCheckConfig)
 }
 
 // helmList runs `helm list` over the given scope (either --all-namespaces or a
@@ -87,7 +100,7 @@ func HelmCheck() {
 		return
 	}
 
-	common.ConfInit("versioncheck", &VersionCheckConfig)
+	loadVersionCheckConfig()
 
 	if !VersionCheckConfig.Helm.Enabled {
 		log.Debug().Msg("Helm check not enabled in versioncheck config, skipping")

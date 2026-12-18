@@ -45,6 +45,11 @@ func TestCheckLatestVersions_OverlappingRunsAlarmOnce(t *testing.T) {
 	}))
 	defer eol.Close()
 
+	nvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"totalResults":0,"vulnerabilities":[]}`))
+	}))
+	defer nvd.Close()
+
 	var alarms atomic.Int32
 	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		alarms.Add(1)
@@ -52,12 +57,14 @@ func TestCheckLatestVersions_OverlappingRunsAlarmOnce(t *testing.T) {
 	}))
 	defer webhook.Close()
 
-	oldBase, oldAlarm := eolAPIBase, monocommon.Config.Alarm
+	oldBase, oldNVDBase, oldAlarm := eolAPIBase, nvdAPIBase, monocommon.Config.Alarm
 	eolAPIBase = eol.URL
+	nvdAPIBase = nvd.URL
 	monocommon.Config.Alarm.Enabled = true
 	monocommon.Config.Alarm.Webhook_urls = []string{webhook.URL}
 	defer func() {
 		eolAPIBase = oldBase
+		nvdAPIBase = oldNVDBase
 		monocommon.Config.Alarm = oldAlarm
 	}()
 

@@ -12,6 +12,7 @@ import (
 
 	monocommon "github.com/monobilisim/monokit/common"
 	"github.com/monobilisim/monokit/common/healthdb"
+	issues "github.com/monobilisim/monokit/common/redmine/issues"
 	"github.com/rs/zerolog/log"
 )
 
@@ -167,6 +168,7 @@ var eolAPIBase = "https://endoflife.date/api"
 const eolLockTimeout = 30 * time.Second
 
 func CheckLatestVersions(apps []AppVersion) {
+	loadVersionCheckConfig()
 	client := &http.Client{Timeout: 10 * time.Second}
 
 	for _, app := range apps {
@@ -279,18 +281,33 @@ func checkLatestVersion(client *http.Client, app AppVersion) {
 	if matchedCycle == nil {
 		log.Debug().Str("app", app.Name).Str("version", currentVersion).Msg("Could not find matching cycle on endoflife.date")
 	} else {
+		issueService := "cve_" + key
 		normalizedLatest := normalizeVersionForEOL(productSlug, matchedCycle.Latest)
 		if compareVersions(normalizedLatest, normalizedCurrent) > 0 {
 			latest := matchedCycle.Latest
 
 			if state.NotifiedVersion != latest {
 				msg := fmt.Sprintf("[versionCheck - %s] [:warning:] Update required: %s version %s is out (you have %s)", monocommon.Config.Identifier, app.Name, latest, currentVersion)
-				log.Info().Str("app", app.Name).Str("latest", latest).Str("current", currentVersion).Msg("New stable LTS release found, sending alarm")
+				cveRes := fetchCVEsForProduct(client, productSlug, normalizedCurrent)
+				if cveSection := formatCVEAlarmSection(cveRes, VersionCheckConfig.CVE.MaxItems); cveSection != "" {
+					msg += "\n" + cveSection
+				}
+				if len(cveRes.Items) > 0 {
+					subject := formatCVERedmineSubject(monocommon.Config.Identifier, app.Name, currentVersion, latest, cveRes.Total)
+					description := formatCVERedmineDescription(monocommon.Config.Identifier, app.Name, currentVersion, latest, cveRes)
+					issues.CheckDown(issueService, subject, description, true, 0)
+					if id := issues.Show(issueService); id != "" {
+						msg += "\n\nRedmine Issue: " + monocommon.GetRedmineDisplayUrl() + "/issues/" + id
+					}
+				}
+				log.Info().Str("app", app.Name).Str("latest", latest).Str("current", currentVersion).Int("cves", cveRes.Total).Msg("New stable LTS release found, sending alarm")
 
 				monocommon.Alarm(msg, "", "", false)
 
 				state.NotifiedVersion = latest
 			}
+		} else {
+			issues.CheckUp(issueService, fmt.Sprintf("%s için %s sürümü %s olarak güncellendi, kapatılıyor.", monocommon.Config.Identifier, app.Name, currentVersion))
 		}
 	}
 
