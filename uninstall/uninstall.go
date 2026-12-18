@@ -45,11 +45,21 @@ var redmineIdentifierRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 var ProjectIdentifier string
 
+const (
+	checkDir  = "/tmp/mono"
+	checkFile = checkDir + "/uninstall_check"
+)
+
+// projectCacheFile remembers which candidate resolved to a project, so the
+// daily check costs one request instead of one per candidate. Var for tests.
+var projectCacheFile = checkDir + "/uninstall_project"
+
+// After this long the full candidate list is tried again, so a more specific
+// project created later (e.g. "acme-web" after "acme") is still noticed.
+const projectCacheMaxAge = 7 * 24 * time.Hour
+
 func Uninstall() {
 	common.Init()
-
-	checkDir := "/tmp/mono"
-	checkFile := checkDir + "/uninstall_check"
 
 	if err := os.MkdirAll(checkDir, 0755); err != nil {
 		log.Error().Err(err).Msg("Failed to create check directory")
@@ -83,8 +93,22 @@ func Uninstall() {
 // destructive, so it must only happen on a definite answer.
 func isProjectInactive() bool {
 	client := &http.Client{Timeout: 30 * time.Second}
+	candidates := projectCandidates()
 
-	for _, candidate := range projectCandidates() {
+	if cached := readCachedProject(candidates); cached != "" {
+		project, statusCode, err := fetchProject(client, cached)
+		switch {
+		case err != nil:
+			log.Error().Err(err).Str("project", cached).Msg("Failed to get the project from redmine for host " + common.Config.Identifier + " while uninstalling monokit.")
+			return false
+		case statusCode == http.StatusOK:
+			return isClosed(project)
+		}
+		// Renamed, deleted or inconclusive: look the project up from scratch.
+		os.Remove(projectCacheFile)
+	}
+
+	for _, candidate := range candidates {
 		project, statusCode, err := fetchProject(client, candidate)
 		switch {
 		case err != nil:
@@ -101,14 +125,45 @@ func isProjectInactive() bool {
 
 		// The first project that exists decides, even if a shorter prefix
 		// belongs to an unrelated closed project.
-		if project.Status != redmineProjectStatusClosed {
-			return false
-		}
-		ProjectIdentifier = project.Identifier
-		return true
+		writeCachedProject(candidate)
+		return isClosed(project)
 	}
 
 	return false
+}
+
+func isClosed(project *Project) bool {
+	if project.Status != redmineProjectStatusClosed {
+		return false
+	}
+	ProjectIdentifier = project.Identifier
+	return true
+}
+
+// readCachedProject returns the candidate that resolved last time, or "" when
+// there is none, it is too old, or the config no longer yields it.
+func readCachedProject(candidates []string) string {
+	info, err := os.Stat(projectCacheFile)
+	if err != nil || time.Since(info.ModTime()) > projectCacheMaxAge {
+		return ""
+	}
+	data, err := os.ReadFile(projectCacheFile)
+	if err != nil {
+		return ""
+	}
+	cached := strings.TrimSpace(string(data))
+	for _, c := range candidates {
+		if c == cached {
+			return cached
+		}
+	}
+	return ""
+}
+
+func writeCachedProject(candidate string) {
+	if err := os.WriteFile(projectCacheFile, []byte(candidate+"\n"), 0644); err != nil {
+		log.Warn().Err(err).Msg("Failed to cache the redmine project for the uninstall check")
+	}
 }
 
 // projectCandidates returns the identifiers this host's Redmine project may
