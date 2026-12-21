@@ -159,3 +159,25 @@ func TestCheckLatestVersions_PackageBackportedCVEs(t *testing.T) {
 		t.Errorf("got %d alarms, want no new alarm for an update within the cycle", len(alarms))
 	}
 }
+
+// A package may carry a more precise upstream version than its binary reports
+// (Ubuntu's mysql-server 8.4.13.1 ships a mysqld saying 8.4.13); a different
+// release must still not match.
+func TestSameUpstream(t *testing.T) {
+	for _, c := range []struct {
+		pkg, detected string
+		want          bool
+	}{
+		{"8.4.13.1-0ubuntu0.26.04.1", "8.4.13", true},
+		{"8.4.13-0ubuntu0.26.04.2", "8.4.13", true},
+		{"3.0.11-1+deb13u5", "3.0.11", true},
+		{"1:10.11.6-0+deb12u1", "10.11.6", true},
+		{"8.4.130-1", "8.4.13", false},
+		{"8.4.14-1", "8.4.13", false},
+		{"8.4-1", "8.4.13", false},
+	} {
+		if got := sameUpstream(c.pkg, c.detected); got != c.want {
+			t.Errorf("sameUpstream(%q, %q) = %v, want %v", c.pkg, c.detected, got, c.want)
+		}
+	}
+}

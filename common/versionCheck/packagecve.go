@@ -86,7 +86,7 @@ func dpkgPackage(path, wantUpstream string) *installedPackage {
 		return nil
 	}
 	source, version, _ := strings.Cut(strings.TrimSpace(string(out)), "\t")
-	if upstreamOf(version) != wantUpstream {
+	if !sameUpstream(version, wantUpstream) {
 		return nil
 	}
 
@@ -108,7 +108,7 @@ func rpmPackage(path, wantUpstream string) *installedPackage {
 	}
 	line, _, _ := strings.Cut(string(out), "\n")
 	f := strings.SplitN(line, "\t", 4)
-	if len(f) != 4 || upstreamOf(f[1]) != wantUpstream {
+	if len(f) != 4 || !sameUpstream(f[1], wantUpstream) {
 		return nil
 	}
 
@@ -164,6 +164,14 @@ func dpkgChangelogCVEs(name string) map[string]bool {
 		return scanCVEs(f)
 	}
 	return nil
+}
+
+// sameUpstream reports whether a package version carries the detected upstream
+// version. The package may be more precise than the binary reports: Ubuntu's
+// mysql-server 8.4.13.1-0ubuntu0.26.04.1 ships a mysqld that says 8.4.13.
+func sameUpstream(pkgVersion, detected string) bool {
+	up := upstreamOf(pkgVersion)
+	return up == detected || strings.HasPrefix(up, detected+".")
 }
 
 // upstreamOf strips the epoch and packaging revision from a package version:
