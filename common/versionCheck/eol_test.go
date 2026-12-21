@@ -23,6 +23,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("XDG_STATE_HOME", dir)
+	// Keep the tests independent of the packages installed on this host.
+	lookupPackage = func(string, string, string) *installedPackage { return nil }
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)

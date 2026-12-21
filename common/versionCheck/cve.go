@@ -68,12 +68,26 @@ type CVEItem struct {
 	ID       string
 	Score    float64
 	Severity string
+	// URL is the advisory page; NVD's when empty.
+	URL string
+	// FixedVersion is the package version fixing it, for distro advisories.
+	FixedVersion string
+}
+
+func (c CVEItem) link() string {
+	if c.URL != "" {
+		return c.URL
+	}
+	return "https://nvd.nist.gov/vuln/detail/" + c.ID
 }
 
 // CVEResult holds deduplicated, sorted CVEs and the total reported count.
 type CVEResult struct {
 	Items []CVEItem
 	Total int
+	// Incomplete is set when the lookup was skipped or a query failed, so an
+	// empty result must not be read as "no known CVEs".
+	Incomplete bool
 }
 
 type nvdResponse struct {
@@ -110,21 +124,23 @@ type nvdCVSSData struct {
 }
 
 // fetchCVEsForProduct queries NVD API v2 for CVEs affecting the given product
-// and version. It is best-effort and returns an empty result on errors.
+// and version. It is best-effort: on errors it returns what it got, marked
+// Incomplete.
 func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVEResult {
 	if VersionCheckConfig.CVE.Disabled {
-		return CVEResult{}
+		return CVEResult{Incomplete: true}
 	}
 
 	cpes, ok := cveProductCPEMap[productSlug]
 	if !ok || len(cpes) == 0 {
-		return CVEResult{}
+		return CVEResult{Incomplete: true}
 	}
 
 	cpeVersion := normalizeVersionForCPE(version)
 	if cpeVersion == "" {
-		return CVEResult{}
+		return CVEResult{Incomplete: true}
 	}
+	incomplete := false
 
 	nvdClient := ensureNVDClient(client)
 	apiKey := strings.TrimSpace(VersionCheckConfig.CVE.APIKey)
@@ -142,6 +158,7 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		req, err := http.NewRequest("GET", reqURL, nil)
 		if err != nil {
 			log.Debug().Err(err).Str("product", productSlug).Str("cpe", cpeName).Msg("Failed to build NVD API request")
+			incomplete = true
 			continue
 		}
 		req.Header.Set("Accept", "application/json")
@@ -153,6 +170,7 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		resp, err := nvdClient.Do(req)
 		if err != nil {
 			log.Debug().Err(err).Str("product", productSlug).Str("cpe", cpeName).Msg("Failed to query NVD API")
+			incomplete = true
 			continue
 		}
 
@@ -160,16 +178,19 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			log.Warn().Int("status", resp.StatusCode).Str("product", productSlug).Str("cpe", cpeName).Msg("Non-200 response from NVD API")
+			incomplete = true
 			continue
 		}
 		if readErr != nil {
 			log.Debug().Err(readErr).Str("product", productSlug).Msg("Failed to read NVD API response")
+			incomplete = true
 			continue
 		}
 
 		var parsed nvdResponse
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			log.Debug().Err(err).Str("product", productSlug).Msg("Failed to parse NVD API response")
+			incomplete = true
 			continue
 		}
 
@@ -196,7 +217,7 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 	}
 
 	if len(deduped) == 0 {
-		return CVEResult{}
+		return CVEResult{Incomplete: incomplete}
 	}
 
 	items := make([]CVEItem, 0, len(deduped))
@@ -217,8 +238,9 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 	}
 
 	return CVEResult{
-		Items: items,
-		Total: total,
+		Items:      items,
+		Total:      total,
+		Incomplete: incomplete,
 	}
 }
 
@@ -321,7 +343,7 @@ func formatCVEAlarmSection(res CVEResult, maxItems int) string {
 	}
 	for i := 0; i < limit; i++ {
 		item := res.Items[i]
-		fmt.Fprintf(&sb, "\n- %s (%.1f %s) https://nvd.nist.gov/vuln/detail/%s", item.ID, item.Score, item.Severity, item.ID)
+		fmt.Fprintf(&sb, "\n- %s (%.1f %s) %s", item.ID, item.Score, item.Severity, item.link())
 	}
 
 	if total > limit {
@@ -370,15 +392,50 @@ func formatCVERedmineDescription(identifier, appName, currentVersion, latestVers
 		fmt.Fprintf(&sb, "**Özet:** %d CVE\n\n", total)
 	}
 
-	sb.WriteString("| CVE | CVSS | Seviye |\n")
-	sb.WriteString("| --- | --- | --- |\n")
-	for _, item := range res.Items {
-		fmt.Fprintf(&sb, "| [%s](https://nvd.nist.gov/vuln/detail/%s) | %.1f | %s |\n", item.ID, item.ID, item.Score, item.Severity)
-	}
+	writeCVETable(&sb, res.Items)
 
 	if res.Total > len(res.Items) {
 		fmt.Fprintf(&sb, "\n_(Toplam %d CVE'den %d tanesi listelendi.)_", res.Total, len(res.Items))
 	}
 
+	return sb.String()
+}
+
+// writeCVETable writes a Redmine (Markdown) table of CVEs, with a column for
+// the fixing package version when the items carry one.
+func writeCVETable(sb *strings.Builder, items []CVEItem) {
+	withFix := false
+	for _, item := range items {
+		if item.FixedVersion != "" {
+			withFix = true
+			break
+		}
+	}
+	if withFix {
+		sb.WriteString("| CVE | CVSS | Seviye | Düzeltildiği Sürüm |\n")
+		sb.WriteString("| --- | --- | --- | --- |\n")
+	} else {
+		sb.WriteString("| CVE | CVSS | Seviye |\n")
+		sb.WriteString("| --- | --- | --- |\n")
+	}
+	for _, item := range items {
+		fmt.Fprintf(sb, "| [%s](%s) | %.1f | %s |", item.ID, item.link(), item.Score, item.Severity)
+		if withFix {
+			fmt.Fprintf(sb, " %s |", item.FixedVersion)
+		}
+		sb.WriteString("\n")
+	}
+}
+
+// formatDistroCVERedmineDescription describes a distro package with security
+// updates waiting, listing CVEs without a fix yet separately.
+func formatDistroCVERedmineDescription(identifier, appName string, pkg *installedPackage, target string, fixable, unfixed []CVEItem) string {
+	var sb strings.Builder
+	sb.WriteString(formatCVERedmineDescription(identifier, appName, pkg.Version, target, CVEResult{Items: fixable, Total: len(fixable)}))
+	fmt.Fprintf(&sb, "\n\n**Paket:** `%s` (`%s`, %s güvenlik kayıtları)\n", pkg.Name, pkg.Source, pkg.Ecosystem)
+	if len(unfixed) > 0 {
+		fmt.Fprintf(&sb, "\n%s'de henüz düzeltmesi yayınlanmamış:\n\n", pkg.Ecosystem)
+		writeCVETable(&sb, unfixed)
+	}
 	return sb.String()
 }

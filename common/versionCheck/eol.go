@@ -197,6 +197,18 @@ func checkLatestVersion(client *http.Client, app AppVersion) {
 
 	normalizedCurrent := normalizeVersionForEOL(productSlug, currentVersion)
 
+	pkg := lookupPackage(app.Name, productSlug, currentVersion)
+	if pkg != nil {
+		log.Debug().Str("app", app.Name).Str("package", pkg.Name).Str("version", pkg.Version).Str("ecosystem", pkg.Ecosystem).
+			Int("changelog_cves", len(pkg.FixedCVEs)).Msg("Detected installed package")
+	}
+	if pkg != nil && pkg.Ecosystem != "" && !VersionCheckConfig.CVE.Disabled {
+		// The distribution maintains it: its advisories, not the upstream
+		// release, say whether it needs an update.
+		checkDistroPackage(client, app, productSlug, key, pkg)
+		return
+	}
+
 	unlock, err := healthdb.Lock("eol_alarm", key, eolLockTimeout)
 	if err != nil {
 		if errors.Is(err, healthdb.ErrLockTimeout) {
@@ -282,13 +294,17 @@ func checkLatestVersion(client *http.Client, app AppVersion) {
 		log.Debug().Str("app", app.Name).Str("version", currentVersion).Msg("Could not find matching cycle on endoflife.date")
 	} else {
 		issueService := "cve_" + key
+		noCVEsLeft := fmt.Sprintf("%s için %s %s sürümünde bilinen açık CVE kalmadı, kapatılıyor.", monocommon.Config.Identifier, app.Name, currentVersion)
 		normalizedLatest := normalizeVersionForEOL(productSlug, matchedCycle.Latest)
 		if compareVersions(normalizedLatest, normalizedCurrent) > 0 {
 			latest := matchedCycle.Latest
 
 			if state.NotifiedVersion != latest {
 				msg := fmt.Sprintf("[versionCheck - %s] [:warning:] Update required: %s version %s is out (you have %s)", monocommon.Config.Identifier, app.Name, latest, currentVersion)
-				cveRes := fetchCVEsForProduct(client, productSlug, normalizedCurrent)
+				cveRes := fetchAppCVEs(client, pkg, productSlug, normalizedCurrent)
+				if len(cveRes.Items) == 0 && !cveRes.Incomplete {
+					issues.CheckUp(issueService, noCVEsLeft)
+				}
 				if cveSection := formatCVEAlarmSection(cveRes, VersionCheckConfig.CVE.MaxItems); cveSection != "" {
 					msg += "\n" + cveSection
 				}
@@ -305,6 +321,16 @@ func checkLatestVersion(client *http.Client, app AppVersion) {
 				monocommon.Alarm(msg, "", "", false)
 
 				state.NotifiedVersion = latest
+			} else if state.AppVersion != currentVersion && !VersionCheckConfig.CVE.Disabled {
+				// Updated within the cycle: CVEs it fixes may close the issue.
+				cveRes := fetchAppCVEs(client, pkg, productSlug, normalizedCurrent)
+				if cveRes.Incomplete {
+					// Keep the old version in the state so the next run retries.
+					return
+				}
+				if len(cveRes.Items) == 0 {
+					issues.CheckUp(issueService, noCVEsLeft)
+				}
 			}
 		} else {
 			issues.CheckUp(issueService, fmt.Sprintf("%s için %s sürümü %s olarak güncellendi, kapatılıyor.", monocommon.Config.Identifier, app.Name, currentVersion))
