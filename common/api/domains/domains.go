@@ -134,58 +134,58 @@ func GetAllDomains(db *gorm.DB) gin.HandlerFunc {
         }
         currentUser := userVal.(User)
 
-        var domains []Domain
+		var domains []Domain
 
-        // Prefer middleware-provided IDs for list filtering to keep handler lean
-        var domainIDs []uint
-        if idsVal, ok := c.Get("domain_list_ids"); ok {
-            if ids, ok2 := idsVal.([]uint); ok2 {
-                domainIDs = ids
-            } else {
-                domainIDs = auth.GetUserDomainIDs(c)
-            }
-        } else {
-            // Fall back to computing via domain context
-            domainIDs = auth.GetUserDomainIDs(c)
-        }
+		var domainIDs []uint
+		hasDomainFilter := false
+		if idsVal, ok := c.Get("domain_list_ids"); ok {
+			hasDomainFilter = true
+			if ids, ok2 := idsVal.([]uint); ok2 {
+				domainIDs = ids
+			} else {
+				domainIDs = []uint{}
+			}
+		}
+		if !hasDomainFilter {
+			if _, ok := c.Get("domain_context"); ok {
+				domainIDs = auth.GetUserDomainIDs(c)
+				hasDomainFilter = true
+			}
+		}
 
-        if domainIDs == nil {
-            // Global/admin via domain context or role fallback
-            if currentUser.Role == "global_admin" || currentUser.Role == "admin" {
-                if err := db.Find(&domains).Error; err != nil {
-                    c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
-                    return
-                }
-            } else {
-                // Fallback when middleware didn't set domain context: filter by memberships
-                var memberships []DomainUser
-                if err := db.Where("user_id = ?", currentUser.ID).Find(&memberships).Error; err != nil {
-                    c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
-                    return
-                }
-                if len(memberships) > 0 {
-                    ids := make([]uint, 0, len(memberships))
-                    for _, m := range memberships {
-                        ids = append(ids, m.DomainID)
-                    }
-                    if err := db.Where("id IN ?", ids).Find(&domains).Error; err != nil {
-                        c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
-                        return
-                    }
-                } else {
-                    domains = []Domain{}
-                }
-            }
-        } else if len(domainIDs) == 0 {
-            // No access
-            domains = []Domain{}
-        } else {
-            // Restricted list
-            if err := db.Where("id IN ?", domainIDs).Find(&domains).Error; err != nil {
-                c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
-                return
-            }
-        }
+		if !hasDomainFilter || domainIDs == nil {
+			if currentUser.Role == "global_admin" || currentUser.Role == "admin" {
+				if err := db.Find(&domains).Error; err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
+					return
+				}
+			} else {
+				var memberships []DomainUser
+				if err := db.Where("user_id = ?", currentUser.ID).Find(&memberships).Error; err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
+					return
+				}
+				if len(memberships) > 0 {
+					ids := make([]uint, 0, len(memberships))
+					for _, m := range memberships {
+						ids = append(ids, m.DomainID)
+					}
+					if err := db.Where("id IN ?", ids).Find(&domains).Error; err != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
+						return
+					}
+				} else {
+					domains = []Domain{}
+				}
+			}
+		} else if len(domainIDs) == 0 {
+			domains = []Domain{}
+		} else {
+			if err := db.Where("id IN ?", domainIDs).Find(&domains).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch domains"})
+				return
+			}
+		}
 
 		var responses []DomainResponse
 		for _, domain := range domains {

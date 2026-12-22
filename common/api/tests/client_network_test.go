@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,9 +19,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func configureTestClient(t *testing.T, url, identifier string) (configDir, hostKeyDir string) {
+	t.Helper()
+	origConf := client.ClientConf
+	origID := common.Config.Identifier
+	t.Cleanup(func() {
+		client.ClientConf = origConf
+		common.Config.Identifier = origID
+	})
+
+	configDir = t.TempDir()
+	hostKeyDir = t.TempDir()
+	client.ClientConf = client.Client{
+		URL:        url,
+		ConfigDir:  configDir,
+		HostKeyDir: hostKeyDir,
+	}
+	common.Config.Identifier = identifier
+	return configDir, hostKeyDir
+}
+
 func TestSendReq_Success(t *testing.T) {
-	// Setup mock server
+	var postCalled bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/host/config" {
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]string{})
+				return
+			}
+			if r.Method == http.MethodPut {
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": "created", "message": "configurations updated"})
+				return
+			}
+		}
 		if r.Method == "GET" && strings.Contains(r.URL.Path, "/hosts/") {
 			// Mock getReq response
 			host := map[string]interface{}{
@@ -37,6 +69,7 @@ func TestSendReq_Success(t *testing.T) {
 			}
 			json.NewEncoder(w).Encode(host)
 		} else if r.Method == "POST" && strings.Contains(r.URL.Path, "/hosts") {
+			postCalled = true
 			// Mock host registration response
 			response := map[string]interface{}{
 				"host": map[string]interface{}{
@@ -51,63 +84,49 @@ func TestSendReq_Success(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Configure client
-	client.ClientConf.URL = server.URL
-	common.Config.Identifier = "test-host"
+	_, hostKeyDir := configureTestClient(t, server.URL, "test-host")
 
-	// Test SendReq
 	client.SendReq("1")
 
-	// Verify no panics or errors occurred
-	assert.True(t, true) // If we reach here, SendReq completed successfully
+	assert.True(t, postCalled)
+	keyBytes, err := os.ReadFile(filepath.Join(hostKeyDir, "test-host"))
+	require.NoError(t, err)
+	assert.Equal(t, "new-api-key-123", string(keyBytes))
 }
 
 func TestSendReq_NetworkFailure(t *testing.T) {
-	// Configure client with invalid URL
-	client.ClientConf.URL = "http://invalid-url-that-does-not-exist:9999"
-	common.Config.Identifier = "test-host"
+	configureTestClient(t, "http://invalid-url-that-does-not-exist:9999", "test-host")
 
-	// Test SendReq with network failure
-	// Should not panic and should handle the error gracefully
 	client.SendReq("1")
 
-	// Verify no panics occurred
 	assert.True(t, true)
 }
 
 func TestSendReq_ServerError(t *testing.T) {
-	// Setup mock server that returns errors
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte("Internal Server Error"))
 	}))
 	defer server.Close()
 
-	client.ClientConf.URL = server.URL
-	common.Config.Identifier = "test-host"
+	configureTestClient(t, server.URL, "test-host")
 
-	// Test SendReq with server error
 	client.SendReq("1")
 
-	// Should handle server errors gracefully
 	assert.True(t, true)
 }
 
 func TestSendReq_InvalidJSON(t *testing.T) {
-	// Setup mock server that returns invalid JSON
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte("invalid json response"))
 	}))
 	defer server.Close()
 
-	client.ClientConf.URL = server.URL
-	common.Config.Identifier = "test-host"
+	configureTestClient(t, server.URL, "test-host")
 
-	// Test SendReq with invalid JSON response
 	client.SendReq("1")
 
-	// Should handle invalid JSON gracefully
 	assert.True(t, true)
 }
 
@@ -123,8 +142,11 @@ func TestSendReq_HostUpForDeletion(t *testing.T) {
 }
 
 func TestSendReq_WithAPIKey(t *testing.T) {
-	// Setup mock server that provides API key
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/host/config" {
+			_ = json.NewEncoder(w).Encode(map[string]string{})
+			return
+		}
 		if r.Method == "GET" {
 			host := map[string]interface{}{
 				"name":   "test-host",
@@ -143,14 +165,13 @@ func TestSendReq_WithAPIKey(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client.ClientConf.URL = server.URL
-	common.Config.Identifier = "test-host"
+	_, hostKeyDir := configureTestClient(t, server.URL, "test-host")
 
-	// Test SendReq that receives an API key
 	client.SendReq("1")
 
-	// Should handle API key response gracefully
-	assert.True(t, true)
+	keyBytes, err := os.ReadFile(filepath.Join(hostKeyDir, "test-host"))
+	require.NoError(t, err)
+	assert.Equal(t, "new-generated-key-456", string(keyBytes))
 }
 
 func TestGetReq_Success(t *testing.T) {
@@ -327,8 +348,12 @@ func TestClientWithCustomHTTPClient(t *testing.T) {
 }
 
 func TestSendReq_ComponentUpdates(t *testing.T) {
-	// Test SendReq with various component states
+	var postCalled bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/host/config" {
+			_ = json.NewEncoder(w).Encode(map[string]string{})
+			return
+		}
 		if r.Method == "GET" {
 			host := map[string]interface{}{
 				"name":               "component-test-host",
@@ -337,12 +362,11 @@ func TestSendReq_ComponentUpdates(t *testing.T) {
 			}
 			json.NewEncoder(w).Encode(host)
 		} else if r.Method == "POST" {
-			// Verify the POST request contains expected component data
+			postCalled = true
 			var requestBody models.Host
 			json.NewDecoder(r.Body).Decode(&requestBody)
 
 			assert.Equal(t, "component-test-host", requestBody.Name)
-			// Should include installed components from common.GetInstalledComponents()
 
 			response := map[string]interface{}{
 				"host": map[string]interface{}{
@@ -354,18 +378,20 @@ func TestSendReq_ComponentUpdates(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client.ClientConf.URL = server.URL
-	common.Config.Identifier = "component-test-host"
+	configureTestClient(t, server.URL, "component-test-host")
 
 	client.SendReq("1")
 
-	// Test passes if no errors occur
-	assert.True(t, true)
+	assert.True(t, postCalled)
 }
 
 func TestSendReq_InventoryExtraction(t *testing.T) {
-	// Test inventory name extraction from identifier
+	var postCalled bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/host/config" {
+			_ = json.NewEncoder(w).Encode(map[string]string{})
+			return
+		}
 		if r.Method == "GET" {
 			host := map[string]interface{}{
 				"name":   "prod-web-01",
@@ -373,10 +399,10 @@ func TestSendReq_InventoryExtraction(t *testing.T) {
 			}
 			json.NewEncoder(w).Encode(host)
 		} else if r.Method == "POST" {
+			postCalled = true
 			var requestBody models.Host
 			json.NewDecoder(r.Body).Decode(&requestBody)
 
-			// Verify the host name is correct
 			assert.Equal(t, "prod-web-01", requestBody.Name)
 
 			response := map[string]interface{}{
@@ -389,10 +415,9 @@ func TestSendReq_InventoryExtraction(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client.ClientConf.URL = server.URL
-	common.Config.Identifier = "prod-web-01"
+	configureTestClient(t, server.URL, "prod-web-01")
 
 	client.SendReq("1")
 
-	assert.True(t, true)
+	assert.True(t, postCalled)
 }

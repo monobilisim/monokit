@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/monobilisim/monokit/common"
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -115,14 +114,25 @@ func TestGetReq_Success(t *testing.T) {
 }
 
 func TestSendReq_DisabledNilHandling(t *testing.T) {
-	// Dummy server and handler omitted since SendReq will never hit it in this test
-	ClientConf = Client{URL: "http://dummy", HTTPClient: http.DefaultClient}
+	restoreSendReqShims(t)
+	origConf := ClientConf
+	origID := common.Config.Identifier
+	t.Cleanup(func() {
+		ClientConf = origConf
+		common.Config.Identifier = origID
+	})
 
-	// SHIM SyncConfig to no-op to avoid config panic
-	syncConfigFn = func(cmd *cobra.Command, args []string) {}
+	ClientConf = Client{
+		URL:        "http://dummy",
+		HTTPClient: http.DefaultClient,
+		ConfigDir:  t.TempDir(),
+		HostKeyDir: t.TempDir(),
+	}
 
-	getReqFn = func(string) (map[string]interface{}, error) {
-		return map[string]interface{}{
+	syncConfigFn = func(string) {}
+
+	getReqFn = func(string) (map[string]any, error) {
+		return map[string]any{
 			"disabledComponents": "",
 			"groups":             "",
 		}, nil
