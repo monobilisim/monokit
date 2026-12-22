@@ -496,6 +496,18 @@ func getCurrentUserId() (string, error) {
 	return strconv.Itoa(int(userId)), nil
 }
 
+// trackerIdFor returns the Redmine tracker (job type) for new issues of service.
+func trackerIdFor(service string) int {
+	switch {
+	case strings.HasPrefix(service, "upcheck/"):
+		return 3
+	case strings.HasPrefix(service, "cve_"):
+		return 18
+	default:
+		return 7
+	}
+}
+
 func Create(service string, subject string, message string) {
 	log.Debug().
 		Str("component", "redmine").
@@ -663,13 +675,7 @@ func Create(service string, subject string, message string) {
 		projectId = common.Config.Redmine.Project_id
 	}
 
-	// Determine tracker (job type). Default stays 7; upCheck uses 3
-	trackerId := 7
-	if strings.HasPrefix(service, "upcheck/") {
-		trackerId = 3
-	}
-
-	body := RedmineIssue{Issue: Issue{ProjectId: projectId, TrackerId: trackerId, Description: message, Subject: subject, PriorityId: priorityId}}
+	body := RedmineIssue{Issue: Issue{ProjectId: projectId, TrackerId: trackerIdFor(service), Description: message, Subject: subject, PriorityId: priorityId}}
 
 	jsonBody, err := json.Marshal(body)
 
@@ -699,13 +705,30 @@ func Create(service string, subject string, message string) {
 
 	defer resp.Body.Close()
 
+	// A rejected issue (e.g. 422 when the tracker is not enabled in the project)
+	// must not be persisted, otherwise later runs would skip creating it.
+	if resp.StatusCode != http.StatusCreated {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		log.Error().
+			Str("component", "redmine").
+			Str("operation", "create_issue").
+			Int("status_code", resp.StatusCode).
+			Str("response", string(respBody)).
+			Str("project_id", projectId).
+			Int("tracker_id", body.Issue.TrackerId).
+			Str("service", service).
+			Msg("Redmine API rejected new issue")
+		return
+	}
+
 	// read response
 	var data RedmineIssue
 
 	err = json.NewDecoder(resp.Body).Decode(&data)
 
-	if err != nil {
+	if err != nil || data.Issue.Id == 0 {
 		log.Error().Err(err).Str("component", "redmine").Str("operation", "create_issue").Str("service", service).Msg("Failed to decode new issue response")
+		return
 	}
 
 	// persist issue id in SQLite
