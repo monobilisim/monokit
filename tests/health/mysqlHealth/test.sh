@@ -1,6 +1,9 @@
 #!/bin/sh
 set -e
 
+sudo mkdir -p /etc/mono
+sudo touch /etc/mono/db.yaml
+
 # Run MySQL health check
 MONOKIT_NOCOLOR=1 ./bin/monokit mysqlHealth > out.log
 
