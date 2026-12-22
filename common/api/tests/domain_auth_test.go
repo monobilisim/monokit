@@ -691,6 +691,19 @@ func TestGetUserDomainIDs_RegularUser(t *testing.T) {
 	assert.Contains(t, domainIDs, uint(2))
 }
 
+func TestGetUserDomainIDs_RegularUserNoDomains(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+	c.Set("domain_context", auth.DomainContext{
+		IsGlobalAdmin: false,
+	})
+
+	domainIDs := auth.GetUserDomainIDs(c)
+	assert.NotNil(t, domainIDs)
+	assert.Empty(t, domainIDs)
+}
+
 func TestHasDomainAdminAccess_NoDomainContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())

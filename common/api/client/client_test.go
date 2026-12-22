@@ -1,26 +1,30 @@
 package client
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/monobilisim/monokit/common"
 	"github.com/shirou/gopsutil/v4/net"
-	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 )
 
-func restoreSendReqShims(t *testing.T) (origSync func(cmd *cobra.Command, args []string), origGetReq func(string) (map[string]interface{}, error), origGetInstalled func() string) {
+func restoreSendReqShims(t *testing.T) (origSync func(string), origGetReq func(string) (map[string]any, error), origGetInstalled func() string) {
 	origSyncFn := syncConfigFn
 	origGetReqFn := getReqFn
+	origGetInstalledFn := getInstalledComponents
 	t.Cleanup(func() {
 		syncConfigFn = origSyncFn
 		getReqFn = origGetReqFn
-		getInstalledComponents = origGetInstalled
+		getInstalledComponents = origGetInstalledFn
 	})
-	return origSyncFn, origGetReqFn, origGetInstalled
+	return origSyncFn, origGetReqFn, origGetInstalledFn
 }
 
 func TestSendReq_Baseline(t *testing.T) {
@@ -39,8 +43,8 @@ func TestSendReq_Baseline(t *testing.T) {
 	defer srv.Close()
 	ClientConf = Client{URL: srv.URL, HTTPClient: srv.Client()}
 
-	syncConfigFn = func(cmd *cobra.Command, args []string) {}
-	getReqFn = func(_ string) (map[string]interface{}, error) {
+	syncConfigFn = func(string) {}
+	getReqFn = func(_ string) (map[string]any, error) {
 		return map[string]interface{}{
 			"disabledComponents": "test-disable",
 			"groups":             "test-group",
@@ -360,5 +364,154 @@ func TestGetIP_NoValidInterfaces(t *testing.T) {
 	ip := GetIP()
 	if ip != "" {
 		t.Errorf("Expected empty IP with only loopback, got %q", ip)
+	}
+}
+
+func TestGetIP_SkipsInterfacesWithoutAddrs(t *testing.T) {
+	orig := netInterfacesFn
+	t.Cleanup(func() { netInterfacesFn = orig })
+
+	netInterfacesFn = func() (net.InterfaceStatList, error) {
+		return []net.InterfaceStat{
+			{Name: "lo", Addrs: []net.InterfaceAddr{{Addr: "127.0.0.1/8"}}},
+			{Name: "eth0"},
+			{Name: "eth1", Addrs: []net.InterfaceAddr{{Addr: "10.0.0.5/24"}}},
+		}, nil
+	}
+
+	if ip := GetIP(); ip != "10.0.0.5" {
+		t.Errorf("Expected 10.0.0.5, got %q", ip)
+	}
+}
+
+func TestSyncConfig_UsesConfiguredDirsWithoutClientInit(t *testing.T) {
+	origConf := ClientConf
+	origID := common.Config.Identifier
+	t.Cleanup(func() {
+		ClientConf = origConf
+		common.Config.Identifier = origID
+	})
+
+	configDir := t.TempDir()
+	hostKeyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostKeyDir, "sync-host"), []byte("secret-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "local.yml"), []byte("local: true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var uploaded map[string]string
+	var getAuth, putAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/host/config" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getAuth = r.Header.Get("Authorization")
+			_ = json.NewEncoder(w).Encode(map[string]string{"remote.yml": "remote: 1\n"})
+		case http.MethodPut:
+			putAuth = r.Header.Get("Authorization")
+			_ = json.NewDecoder(r.Body).Decode(&uploaded)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	common.Config.Identifier = "sync-host"
+	ClientConf = Client{
+		URL:        srv.URL,
+		HTTPClient: srv.Client(),
+		ConfigDir:  configDir,
+		HostKeyDir: hostKeyDir,
+	}
+
+	syncConfig("1")
+
+	gotRemote, err := os.ReadFile(filepath.Join(configDir, "remote.yml"))
+	if err != nil {
+		t.Fatalf("expected remote.yml to be written: %v", err)
+	}
+	if string(gotRemote) != "remote: 1\n" {
+		t.Errorf("unexpected remote.yml content: %q", string(gotRemote))
+	}
+	if getAuth != "secret-token" || putAuth != "secret-token" {
+		t.Errorf("expected Authorization header on GET and PUT, got %q and %q", getAuth, putAuth)
+	}
+	if uploaded["local.yml"] != "local: true\n" || uploaded["remote.yml"] != "remote: 1\n" {
+		t.Errorf("unexpected uploaded configs: %#v", uploaded)
+	}
+}
+
+func TestClientConf_IgnoresDirFieldsFromYAML(t *testing.T) {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	yamlBody := "url: https://api.example.com\nconfigdir: /tmp/evil-config\nhostkeydir: /tmp/evil-keys\n"
+	if err := v.ReadConfig(strings.NewReader(yamlBody)); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg Client
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.URL != "https://api.example.com" {
+		t.Errorf("expected URL to be populated, got %q", cfg.URL)
+	}
+	if cfg.ConfigDir != "" || cfg.HostKeyDir != "" {
+		t.Errorf("expected ConfigDir and HostKeyDir to ignore YAML keys, got %q and %q", cfg.ConfigDir, cfg.HostKeyDir)
+	}
+}
+
+func TestSyncConfig_RejectsPathTraversalFilenames(t *testing.T) {
+	origConf := ClientConf
+	origID := common.Config.Identifier
+	t.Cleanup(func() {
+		ClientConf = origConf
+		common.Config.Identifier = origID
+	})
+
+	parentDir := t.TempDir()
+	configDir := filepath.Join(parentDir, "mono")
+	hostKeyDir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/host/config" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"../escape.yml":  "evil",
+				"sub/nested.yml": "evil",
+				"safe.yml":       "ok: true\n",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	common.Config.Identifier = "sync-host"
+	ClientConf = Client{
+		URL:        srv.URL,
+		HTTPClient: srv.Client(),
+		ConfigDir:  configDir,
+		HostKeyDir: hostKeyDir,
+	}
+
+	syncConfig("1")
+
+	if _, err := os.Stat(filepath.Join(parentDir, "escape.yml")); !os.IsNotExist(err) {
+		t.Fatalf("path traversal file should not be written outside configDir")
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "sub", "nested.yml")); !os.IsNotExist(err) {
+		t.Fatalf("nested path file should not be written")
+	}
+	got, err := os.ReadFile(filepath.Join(configDir, "safe.yml"))
+	if err != nil {
+		t.Fatalf("expected safe.yml to be written: %v", err)
+	}
+	if string(got) != "ok: true\n" {
+		t.Errorf("unexpected safe.yml content: %q", string(got))
 	}
 }

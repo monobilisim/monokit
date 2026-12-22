@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -32,7 +33,9 @@ type (
 
 type Client struct {
 	URL        string
-	HTTPClient *http.Client // Allows injection for testing
+	HTTPClient *http.Client `mapstructure:"-"` // Allows injection for testing
+	ConfigDir  string       `mapstructure:"-"`
+	HostKeyDir string       `mapstructure:"-"`
 }
 
 // hc returns the configured *http.Client, or http.DefaultClient if nil.
@@ -41,6 +44,14 @@ func (c *Client) hc() *http.Client {
 		return c.HTTPClient
 	}
 	return http.DefaultClient
+}
+
+func (c *Client) configDir() string {
+	return cmp.Or(c.ConfigDir, "/etc/mono")
+}
+
+func (c *Client) hostKeyDir() string {
+	return cmp.Or(c.HostKeyDir, "/var/lib/mono/api/hostkey")
 }
 
 func getIdentifier() string {
@@ -77,7 +88,7 @@ func GetServiceStatus(serviceName string) (bool, string) {
 	}
 
 	// Add host key if available
-	keyPath := filepath.Join("/var/lib/mono/api/hostkey", common.Config.Identifier)
+	keyPath := filepath.Join(ClientConf.hostKeyDir(), common.Config.Identifier)
 	if hostKey, err := os.ReadFile(keyPath); err == nil {
 		req.Header.Set("Authorization", string(hostKey))
 	}
@@ -178,8 +189,9 @@ func GetIP() string {
 	}
 
 	for _, iface := range interfaces {
-		if iface.Name != "lo" {
-			return strings.Split(iface.Addrs[0].Addr, "/")[0]
+		if iface.Name != "lo" && len(iface.Addrs) > 0 {
+			addr, _, _ := strings.Cut(iface.Addrs[0].Addr, "/")
+			return addr
 		}
 	}
 
@@ -285,7 +297,7 @@ func GetHosts(apiVersion string, hostName string) []Host {
 // ---- Begin shims for test injection ----
 // These function vars are used for unit tests. Production code uses the original implementations below.
 var (
-	syncConfigFn           = SyncConfig
+	syncConfigFn           = syncConfig
 	getReqFn               = GetReq
 	getInstalledComponents = common.GetInstalledComponents
 	netInterfacesFn        = net.Interfaces
@@ -294,8 +306,8 @@ var (
 // ---- End shims for test injection ----
 
 func SendReq(apiVersion string) {
-	// Sync host configuration with server
-	syncConfigFn(nil, nil)
+	apiVersion = cmp.Or(apiVersion, "1")
+	syncConfigFn(apiVersion)
 
 	beforeHost, err := getReqFn(apiVersion)
 
@@ -352,7 +364,7 @@ func SendReq(apiVersion string) {
 	}
 
 	// Try to read the host key
-	keyPath := filepath.Join("/var/lib/mono/api/hostkey", common.Config.Identifier)
+	keyPath := filepath.Join(ClientConf.hostKeyDir(), common.Config.Identifier)
 	if hostKey, err := os.ReadFile(keyPath); err == nil {
 		req.Header.Set("Authorization", string(hostKey))
 	}
@@ -398,7 +410,7 @@ func SendReq(apiVersion string) {
 
 	// If we received an API key, save it
 	if response.ApiKey != "" {
-		keyPath := "/var/lib/mono/api/hostkey"
+		keyPath := ClientConf.hostKeyDir()
 		if err := os.MkdirAll(keyPath, 0755); err != nil {
 			fmt.Printf("Error creating directory: %v\n", err)
 			return
@@ -449,22 +461,30 @@ func ClientInit() string {
 
 // SyncConfig synchronizes local config with the server.
 func SyncConfig(cmd *cobra.Command, args []string) {
-    apiVersion := ClientInit()
-    hostname := common.Config.Identifier
-    configDir := "/etc/mono"
-    client := ClientConf.hc()
+	apiVersion := ClientInit()
+	syncConfig(apiVersion)
+}
 
-    // Ensure config directory exists
-    if err := os.MkdirAll(configDir, 0755); err != nil {
-        log.Error().Err(err).Msg("Failed to create config directory")
-        return
-    }
+func syncConfig(apiVersion string) {
+	if ClientConf.URL == "" {
+		return
+	}
+	apiVersion = cmp.Or(apiVersion, "1")
+	hostname := common.Config.Identifier
+	configDir := ClientConf.configDir()
+	client := ClientConf.hc()
 
-    log.Debug().Str("hostname", hostname).Msg("SyncConfig: Starting configuration sync for host")
+	// Ensure config directory exists
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		log.Error().Err(err).Msg("Failed to create config directory")
+		return
+	}
 
-    // Get host key for authentication
-    keyPath := filepath.Join("/var/lib/mono/api/hostkey", hostname)
-    hostKey, _ := os.ReadFile(keyPath) // Ignore error, we'll just proceed without host key
+	log.Debug().Str("hostname", hostname).Msg("SyncConfig: Starting configuration sync for host")
+
+	// Get host key for authentication
+	keyPath := filepath.Join(ClientConf.hostKeyDir(), hostname)
+	hostKey, _ := os.ReadFile(keyPath) // Ignore error, we'll just proceed without host key
 
     // Prefer host-token based endpoint that infers hostname from token
     baseURL := ClientConf.URL + "/api/v" + apiVersion + "/host/config"
@@ -502,6 +522,10 @@ func SyncConfig(cmd *cobra.Command, args []string) {
 
     // Write remote configs to local files
     for filename, content := range remoteConfigs {
+        if filename == "" || filename == "." || filename == ".." || filepath.Base(filename) != filename || strings.ContainsAny(filename, `/\`) {
+            log.Warn().Str("filename", filename).Msg("Skipping unsafe remote config filename")
+            continue
+        }
         localPath := filepath.Join(configDir, filename)
         if err := os.WriteFile(localPath, []byte(content), 0644); err != nil {
             log.Error().Str("filename", filename).Err(err).Msg("Error writing config file")

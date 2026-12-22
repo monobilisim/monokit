@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/monobilisim/monokit/common/api/auth"
 	"github.com/monobilisim/monokit/common/api/domains"
 	"github.com/monobilisim/monokit/common/api/models"
 	"github.com/stretchr/testify/assert"
@@ -310,12 +311,12 @@ func TestGetAllDomains_MissingUser(t *testing.T) {
 	handler := domains.GetAllDomains(db)
 	handler(c)
 
-    assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, http.StatusForbidden, w.Code)
 
-    var response []models.DomainResponse
-    err := json.Unmarshal(w.Body.Bytes(), &response)
-    require.NoError(t, err)
-    assert.Len(t, response, 0)
+	var response map[string]string
+	err := json.Unmarshal(w.Body.Bytes(), &response)
+	require.NoError(t, err)
+	assert.Equal(t, "Global admin access required", response["error"])
 }
 
 func TestGetAllDomains_NonAdminUser(t *testing.T) {
@@ -344,6 +345,94 @@ func TestGetAllDomains_NonAdminUser(t *testing.T) {
     err := json.Unmarshal(w.Body.Bytes(), &response)
     require.NoError(t, err)
     assert.Len(t, response, 0)
+}
+
+func TestGetAllDomains_FilterBranches(t *testing.T) {
+	db := SetupTestDB(t)
+	defer CleanupTestDB(db)
+
+	admin := models.User{Username: "gadmin", Email: "gadmin@example.com", Role: "global_admin"}
+	regular := models.User{Username: "member", Email: "member@example.com", Role: "user"}
+	require.NoError(t, db.Create(&admin).Error)
+	require.NoError(t, db.Create(&regular).Error)
+
+	d1 := models.Domain{Name: "alpha", Description: "Alpha", Active: true}
+	d2 := models.Domain{Name: "beta", Description: "Beta", Active: true}
+	require.NoError(t, db.Create(&d1).Error)
+	require.NoError(t, db.Create(&d2).Error)
+	require.NoError(t, db.Create(&models.DomainUser{UserID: regular.ID, DomainID: d1.ID, Role: "domain_user"}).Error)
+
+	handler := domains.GetAllDomains(db)
+
+	t.Run("membership fallback without middleware", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", regular)
+		handler(c)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp []models.DomainResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Len(t, resp, 1)
+		assert.Equal(t, "alpha", resp[0].Name)
+	})
+
+	t.Run("explicit empty domain_list_ids denies global admin", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", admin)
+		c.Set("domain_list_ids", []uint{})
+		handler(c)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp []models.DomainResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Empty(t, resp)
+	})
+
+	t.Run("malformed domain_list_ids fails closed", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", admin)
+		c.Set("domain_list_ids", "not-a-slice")
+		handler(c)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp []models.DomainResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Empty(t, resp)
+	})
+
+	t.Run("restricted domain_list_ids filters result", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", regular)
+		c.Set("domain_list_ids", []uint{d2.ID})
+		handler(c)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp []models.DomainResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Len(t, resp, 1)
+		assert.Equal(t, "beta", resp[0].Name)
+	})
+
+	t.Run("domain_context without domain_list_ids filters by context", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", regular)
+		c.Set("domain_context", auth.DomainContext{
+			IsGlobalAdmin: false,
+			UserDomains:   []models.DomainUser{{UserID: regular.ID, DomainID: d2.ID, Role: "domain_user"}},
+		})
+		handler(c)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp []models.DomainResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Len(t, resp, 1)
+		assert.Equal(t, "beta", resp[0].Name)
+	})
 }
 
 func TestGetDomainByID_InvalidIDParam(t *testing.T) {

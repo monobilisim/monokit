@@ -227,7 +227,7 @@ func GetUserDomainIDs(c *gin.Context) []uint {
 		return nil // nil indicates access to all domains
 	}
 
-	var domainIDs []uint
+	domainIDs := make([]uint, 0, len(context.UserDomains))
 	for _, userDomain := range context.UserDomains {
 		domainIDs = append(domainIDs, userDomain.DomainID)
 	}
