@@ -39,14 +39,33 @@ func mariadbOrMysql() string {
 // Linux, used when the server binary's --help output can't be read.
 var defaultMyCnfPaths = []string{"/etc/my.cnf", "/etc/mysql/my.cnf", "~/.my.cnf"}
 
+func expandDefaultMyCnfPaths() []string {
+	home := os.Getenv("HOME")
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+
+	paths := make([]string, 0, len(defaultMyCnfPaths))
+	for _, p := range defaultMyCnfPaths {
+		if strings.HasPrefix(p, "~") {
+			if home == "" {
+				continue
+			}
+			p = strings.Replace(p, "~", home, 1)
+		}
+		paths = append(paths, p)
+	}
+	return paths
+}
+
 func FindMyCnf() []string {
 	daemonBinary := "/usr/sbin/" + mariadbOrMysql() + "d"
-	// Check if the daemon binary exists before trying to execute it
 	_, err := exec.LookPath(daemonBinary)
 	if err != nil {
-		// Log as debug because this is expected on systems without MySQL/MariaDB server installed
-		log.Debug().Msg(fmt.Sprintf("Daemon binary %s not found, cannot determine config paths via --help. Error: %v", daemonBinary, err))
-		return nil // Cannot proceed without the daemon binary
+		log.Debug().Str("binary", daemonBinary).Err(err).Msg("Daemon binary not found; using default my.cnf paths")
+		return expandDefaultMyCnfPaths()
 	}
 
 	// The exit status is not trusted: e.g. MariaDB prints the option file list
@@ -69,11 +88,7 @@ func FindMyCnf() []string {
 	}
 
 	log.Warn().Err(runErr).Str("binary", daemonBinary).Strs("fallback", defaultMyCnfPaths).Msg("Could not read option file list from daemon --help; using default my.cnf paths")
-	paths := make([]string, len(defaultMyCnfPaths))
-	for i, p := range defaultMyCnfPaths {
-		paths[i] = strings.Replace(p, "~", os.Getenv("HOME"), 1)
-	}
-	return paths
+	return expandDefaultMyCnfPaths()
 }
 
 func ParseMyCnfAndConnect(profile string) (string, error) {
