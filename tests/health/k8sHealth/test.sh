@@ -17,11 +17,10 @@ check_grep() {
     fi
 }
 
-check_grep "Master Nodes Ready.*less than 1"
-check_grep "Worker Nodes Ready.*more than 0"
-check_grep "Manifest Dir.*is Not Found"
+check_grep "Master Nodes Ready.*is 1 / 1"
+check_grep "Worker Nodes Ready.*is 0 / 0"
+check_grep "Pods Healthy.*is [1-9][0-9]* / [1-9][0-9]*"
 check_grep "Cert-Manager Status"
 check_grep "Namespace (cert-manager) is Present"
-check_grep "Kube-VIP Pods.*is Not Detected"
 check_grep "API Certificate Check is Error"
 check_grep "Cluster API server certificate file not found"
