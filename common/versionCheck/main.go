@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -80,6 +81,12 @@ func CreateNews(service string, oldVersion string, newVersion string, compactTit
 }
 
 func ensureSbinInPath() {
+	// Windows has no sbin dirs, and its PATH is ";"-separated: appending
+	// ":/usr/local/sbin..." would break its last entry.
+	if runtime.GOOS == "windows" {
+		return
+	}
+
 	current := os.Getenv("PATH")
 	existing := make(map[string]bool)
 	for _, p := range strings.Split(current, ":") {

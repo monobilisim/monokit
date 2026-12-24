@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -60,6 +61,14 @@ const projectCacheMaxAge = 7 * 24 * time.Hour
 
 func Uninstall() {
 	common.Init()
+
+	// Every removal step below is for Linux/FreeBSD (crontab, PAM, systemd,
+	// /usr/local/bin). On Windows they would all fail, the host would be told
+	// monokit was uninstalled while nothing was removed, and the exit would
+	// stop the requested command, or the monokit-daemon service, from running.
+	if runtime.GOOS == "windows" {
+		return
+	}
 
 	if err := os.MkdirAll(checkDir, 0755); err != nil {
 		log.Error().Err(err).Msg("Failed to create check directory")

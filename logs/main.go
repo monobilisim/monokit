@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/monobilisim/monokit/common"
 	"github.com/spf13/cobra"
 )
 
@@ -116,7 +117,7 @@ func executeLogsCmd(flags cmdFlags) {
 	}
 
 	// Get log file path
-	logPath := getLogFilePath()
+	logPath := common.LogFilePath()
 
 	// Parse log file
 	entries, err := parseLogFile(logPath)

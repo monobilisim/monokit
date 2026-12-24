@@ -208,6 +208,29 @@ func Init() {
 		Msg("Monokit initialization completed")
 }
 
+// LogFilePath returns the file monokit logs to: the system log when run as
+// root, a per-user file otherwise. Geteuid is -1 on Windows, so there it is
+// always the per-user file. "monokit logs" reads the same file.
+func LogFilePath() string {
+	userMode := os.Geteuid() != 0
+
+	if runtime.GOOS == "windows" {
+		if userMode {
+			return filepath.Join(os.Getenv("USERPROFILE"), "AppData", "Local", "monokit", "monokit.log")
+		}
+		return "C:\\ProgramData\\mono\\monokit.log"
+	}
+
+	if userMode {
+		xdgStateHome := os.Getenv("XDG_STATE_HOME")
+		if xdgStateHome == "" {
+			xdgStateHome = os.Getenv("HOME") + "/.local/state"
+		}
+		return xdgStateHome + "/monokit/monokit.log"
+	}
+	return "/var/log/monokit.log"
+}
+
 // InitZerolog configures zerolog with enhanced structured logging
 func InitZerolog() {
 	// We also check userMode here because InitZerolog is the first thing that is called
@@ -250,35 +273,9 @@ func InitZerolog() {
 	zerolog.MessageFieldName = "message"
 	zerolog.ErrorFieldName = "error"
 
-	// Determine log file path
-	// Determine log file path
-	logfilePath := "/var/log/monokit.log"
-
-	if runtime.GOOS == "windows" {
-		logfilePath = "C:\\ProgramData\\mono\\monokit.log"
-		if userMode {
-			home := os.Getenv("USERPROFILE")
-			logfilePath = filepath.Join(home, "AppData", "Local", "monokit", "monokit.log")
-		}
-		// Ensure directory exists
-		logDir := filepath.Dir(logfilePath)
-		if _, err := os.Stat(logDir); os.IsNotExist(err) {
-			os.MkdirAll(logDir, 0755)
-		}
-	} else {
-		if userMode {
-			xdgStateHome := os.Getenv("XDG_STATE_HOME")
-			if xdgStateHome == "" {
-				xdgStateHome = os.Getenv("HOME") + "/.local/state"
-			}
-
-			// Create the directory if it doesn't exist
-			if _, err := os.Stat(xdgStateHome + "/monokit"); os.IsNotExist(err) {
-				os.MkdirAll(xdgStateHome+"/monokit", 0755)
-			}
-
-			logfilePath = xdgStateHome + "/monokit/monokit.log"
-		}
+	logfilePath := LogFilePath()
+	if _, err := os.Stat(filepath.Dir(logfilePath)); os.IsNotExist(err) {
+		os.MkdirAll(filepath.Dir(logfilePath), 0755)
 	}
 
 	// Ensure we can create/write the log file (permission check)

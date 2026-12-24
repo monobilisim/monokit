@@ -5,24 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
-
-func getLogFilePath() string {
-	// Use same logic as common/main.go InitZerolog
-	if os.Geteuid() != 0 {
-		// User mode
-		xdgStateHome := os.Getenv("XDG_STATE_HOME")
-		if xdgStateHome == "" {
-			xdgStateHome = os.Getenv("HOME") + "/.local/state"
-		}
-		return filepath.Join(xdgStateHome, "monokit", "monokit.log")
-	}
-	// System mode
-	return "/var/log/monokit.log"
-}
 
 func parseLogFile(filePath string) ([]LogEntry, error) {
 	file, err := os.Open(filePath)

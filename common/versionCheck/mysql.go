@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -13,9 +14,14 @@ import (
 // MySQLCheck detects the installed MySQL/MariaDB server version, compares
 // with stored value, creates news on change, and persists the current version.
 func MySQLCheck() {
-	currentPath := os.Getenv("PATH")
-	newPath := fmt.Sprintf("/usr/sbin:%s", currentPath)
-	os.Setenv("PATH", newPath)
+	// Windows has no /usr/sbin, and its PATH is ";"-separated: prepending
+	// "/usr/sbin:" would break its first entry, usually C:\Windows\system32,
+	// for every check that runs after this one.
+	if runtime.GOOS != "windows" {
+		currentPath := os.Getenv("PATH")
+		newPath := fmt.Sprintf("/usr/sbin:%s", currentPath)
+		os.Setenv("PATH", newPath)
+	}
 
 	serverBinary := ""
 	if _, err := exec.LookPath("mysqld"); err == nil {

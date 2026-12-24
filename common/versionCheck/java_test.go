@@ -3,6 +3,7 @@ package common
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -122,15 +123,25 @@ func TestEOLLookupAndNormalizeJava(t *testing.T) {
 }
 
 func TestResolveExecutableJavaDeduplication(t *testing.T) {
+	// Windows has no executable bit: there an .exe name is what makes a file
+	// executable, so the non-executable file is the one without it.
+	exe := ""
+	if runtime.GOOS == "windows" {
+		exe = ".exe"
+	}
+
 	dir := t.TempDir()
-	target := filepath.Join(dir, "java-real")
+	target := filepath.Join(dir, "java-real"+exe)
 	if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 
-	link1 := filepath.Join(dir, "java-link1")
-	link2 := filepath.Join(dir, "java-link2")
+	link1 := filepath.Join(dir, "java-link1"+exe)
+	link2 := filepath.Join(dir, "java-link2"+exe)
 	if err := os.Symlink(target, link1); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("creating symlinks needs Administrator or Developer Mode on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := os.Symlink(link1, link2); err != nil {
@@ -153,5 +164,17 @@ func TestResolveExecutableJavaDeduplication(t *testing.T) {
 	}
 	if _, ok := resolveExecutableJava(nonExec); ok {
 		t.Fatalf("expected non-executable file to be rejected")
+	}
+}
+
+func TestIsJavaExeName(t *testing.T) {
+	want := map[string]bool{"java": true, "javac": false, "java.exe": false, "JAVA.EXE": false}
+	if runtime.GOOS == "windows" {
+		want = map[string]bool{"java.exe": true, "JAVA.EXE": true, "javaw.exe": false, "java": false}
+	}
+	for name, w := range want {
+		if got := isJavaExeName(name); got != w {
+			t.Errorf("isJavaExeName(%q) = %v, want %v", name, got, w)
+		}
 	}
 }

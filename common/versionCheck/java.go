@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ type javaBinary struct {
 //	java version "1.8.0_432"
 var javaVersionRegex = regexp.MustCompile(`(?im)^(?:openjdk|java)\s+(?:full\s+)?version\s+"([^"]+)"`)
 
-var javaGlobPatterns = []string{
+var javaUnixGlobPatterns = []string{
 	"/usr/lib/jvm/*/bin/java",
 	"/usr/lib/jvm/*/jre/bin/java",
 	"/usr/java/*/bin/java",
@@ -39,6 +40,50 @@ var javaGlobPatterns = []string{
 	"/opt/java/*/bin/java",
 	"/usr/share/*/jdk/bin/java",
 	"/usr/share/*/jre/bin/java",
+}
+
+// javaWindowsGlobPatterns are the install directories of the common JDK
+// vendors under %ProgramFiles%. Their installers do not always put java on
+// PATH, and only the first one on PATH would be found.
+var javaWindowsGlobPatterns = []string{
+	`Java\*\bin\java.exe`,             // Oracle
+	`Eclipse Adoptium\*\bin\java.exe`, // Temurin
+	`Microsoft\jdk-*\bin\java.exe`,
+	`Amazon Corretto\*\bin\java.exe`,
+	`Zulu\*\bin\java.exe`,
+	`BellSoft\*\bin\java.exe`,
+}
+
+// javaExeName is the file name of the java launcher on this platform.
+func javaExeName() string {
+	if runtime.GOOS == "windows" {
+		return "java.exe"
+	}
+	return "java"
+}
+
+// isJavaExeName reports whether name, a file name without directory, is the
+// java launcher. Windows file names are case-insensitive.
+func isJavaExeName(name string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(name, javaExeName())
+	}
+	return name == javaExeName()
+}
+
+func javaGlobPatterns() []string {
+	if runtime.GOOS != "windows" {
+		return javaUnixGlobPatterns
+	}
+	programFiles := os.Getenv("ProgramFiles")
+	if programFiles == "" {
+		programFiles = `C:\Program Files`
+	}
+	patterns := make([]string, 0, len(javaWindowsGlobPatterns))
+	for _, p := range javaWindowsGlobPatterns {
+		patterns = append(patterns, filepath.Join(programFiles, p))
+	}
+	return patterns
 }
 
 // javaStoreKey converts a canonical Java binary path into a filesystem-safe
@@ -63,7 +108,8 @@ func javaStoreKey(path string) string {
 }
 
 // resolveExecutableJava resolves symlinks and verifies that path points to a
-// regular executable file.
+// regular executable file. Windows has no executable bit (os.Stat reports
+// every file as rw-rw-rw-), so there the .exe extension decides.
 func resolveExecutableJava(path string) (string, bool) {
 	if path == "" {
 		return "", false
@@ -77,7 +123,14 @@ func resolveExecutableJava(path string) (string, bool) {
 	}
 
 	info, err := os.Stat(resolved)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	if runtime.GOOS == "windows" {
+		if !strings.EqualFold(filepath.Ext(resolved), ".exe") {
+			return "", false
+		}
+	} else if info.Mode().Perm()&0111 == 0 {
 		return "", false
 	}
 
@@ -97,13 +150,13 @@ func discoverRunningJavaBinaries() []string {
 	var candidates []string
 	for _, proc := range procs {
 		if exe, err := proc.Exe(); err == nil && exe != "" && !strings.HasSuffix(exe, " (deleted)") {
-			if filepath.Base(exe) == "java" {
+			if isJavaExeName(filepath.Base(exe)) {
 				candidates = append(candidates, exe)
 			}
 		}
 
 		if args, err := proc.CmdlineSlice(); err == nil && len(args) > 0 {
-			if filepath.IsAbs(args[0]) && filepath.Base(args[0]) == "java" {
+			if filepath.IsAbs(args[0]) && isJavaExeName(filepath.Base(args[0])) {
 				candidates = append(candidates, args[0])
 			}
 		}
@@ -131,10 +184,10 @@ func discoverJavaBinaries() []javaBinary {
 
 	var candidates []string
 	if javaHome := strings.TrimSpace(os.Getenv("JAVA_HOME")); javaHome != "" {
-		candidates = append(candidates, filepath.Join(javaHome, "bin", "java"))
+		candidates = append(candidates, filepath.Join(javaHome, "bin", javaExeName()))
 	}
 	candidates = append(candidates, discoverRunningJavaBinaries()...)
-	for _, pattern := range javaGlobPatterns {
+	for _, pattern := range javaGlobPatterns() {
 		if matches, err := filepath.Glob(pattern); err == nil {
 			candidates = append(candidates, matches...)
 		}
