@@ -21,6 +21,7 @@ import (
 	"github.com/monobilisim/monokit/daemon"
 	"github.com/monobilisim/monokit/entraHealth"
 	"github.com/monobilisim/monokit/esHealth"
+	"github.com/monobilisim/monokit/iisHealth"
 	"github.com/monobilisim/monokit/lbPolicy"
 	"github.com/monobilisim/monokit/logs"
 	"github.com/monobilisim/monokit/opnsenseHealth"
@@ -99,6 +100,12 @@ func main() {
 		Use:   "winHealth",
 		Short: "Windows Health",
 		Run:   winHealth.Main,
+	}
+
+	var iisHealthCmd = &cobra.Command{
+		Use:   "iisHealth",
+		Short: "IIS Health (services, application pools, sites, certificates)",
+		Run:   iisHealth.Main,
 	}
 
 	var redmineCmd = &cobra.Command{
@@ -356,6 +363,7 @@ func main() {
 	/// OS Health
 	RootCmd.AddCommand(osHealthCmd)
 	RootCmd.AddCommand(winHealthCmd)
+	RootCmd.AddCommand(iisHealthCmd)
 	RootCmd.AddCommand(opnsenseHealthCmd)
 
 	/// Microsoft app secret expiry

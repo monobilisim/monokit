@@ -259,6 +259,14 @@ These core tools will be available in every monokit installation.
     - A successful check is reused for `check_interval_minutes` (default 60), since each check is a sign-in of the app.
     - Config: `/etc/mono/entra.yaml`
 
+- iisHealth (Windows)
+    - Watches IIS: alarms when W3SVC or WAS is not running, when an application pool that serves applications is stopped (as WAS does after repeated worker failures or with an invalid pool identity, leaving the sites answering 503), and when a site is stopped.
+    - A stopped pool's alarm quotes WAS's last event about it, which usually says why it stopped.
+    - Reads the certificate of every HTTPS binding of a running site over TLS and alarms when fewer than `cert_expiry_days` (default 14) days are left, once more when it expires, and when it cannot be read; sends a recovery when it is renewed.
+    - Pools and sites that IIS is set not to start (`autoStart` / `serverAutoStart` false), or listed in `exclude_app_pools` / `exclude_sites`, are not alarmed.
+    - Runs on every host where IIS is installed; the config is optional.
+    - Config: `C:\ProgramData\mono\iis.yml`
+
 - ufw
     - Manages UFW rules by downloading and applying IP lists from URLs.
     - Supports both dynamic URL-based rules and static rules.
@@ -288,6 +296,7 @@ If you use Monokit on a place where there is no proper color support, you can di
 - Run `monokit.exe winHealth` from an elevated terminal to collect and report Windows health data.
 - Enable Windows service monitoring by setting `services.enabled: true` in `win.yaml`; use `include`, `exclude`, and `status` lists to scope which services are reported.
 - License expiry alerts use the `license.expiration_limit` value in `win.yaml` (defaults to 30 days).
+- On hosts with IIS, run `monokit.exe iisHealth` to check its services, application pools, sites and HTTPS certificates; the daemon runs it automatically. `config/iis.yml` is optional.
 
 ---
 

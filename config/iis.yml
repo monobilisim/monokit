@@ -1,0 +1,33 @@
+# IIS health on Windows. This file is optional: iisHealth runs with the defaults
+# below on every host where IIS (the W3SVC service) is installed, from the
+# daemon or as "monokit.exe iisHealth".
+#
+# It alarms when:
+#   - W3SVC or WAS is not running (unless W3SVC is disabled: IIS is meant to be off);
+#   - an application pool is stopped while it serves applications, which then
+#     answer 503. This is how WAS reacts to a crashing worker process (rapid-fail
+#     protection) or an invalid pool identity; the alarm quotes WAS's last event
+#     about the pool, which says why;
+#   - a site is stopped;
+#   - the certificate served on an HTTPS binding of a running site is close to
+#     expiry, has expired, or cannot be read.
+# Pools and sites that IIS is set not to start (autoStart / serverAutoStart
+# false) are shown but not alarmed.
+
+# Alarm when fewer than this many days are left on a certificate. A second alarm
+# goes out when it expires.
+cert_expiry_days: 14
+
+# Read the certificates of HTTPS bindings. They are read over TLS from the
+# binding's address (this host for "*"), with the binding's host name as SNI.
+check_certificates: true
+
+# Timeout for reading one certificate, in seconds.
+cert_timeout_seconds: 5
+
+# Pools and sites that are never alarmed, e.g. ones kept stopped on purpose.
+# Matching ignores case; * and ? are wildcards.
+exclude_app_pools: []
+#  - "Classic .NET AppPool"
+exclude_sites: []
+#  - "old-*"
