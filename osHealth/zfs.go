@@ -179,7 +179,7 @@ func collectZFSDatasetInfo() []ZFSDatasetInfo {
 	if _, err := exec.LookPath("zfs"); err != nil {
 		return nil
 	}
-	cmd := exec.Command("zfs", "list", "-H", "-p", "-o", "name,used,avail")
+	cmd := exec.Command("zfs", "list", "-H", "-p", "-o", "name,used,avail,mountpoint")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		log.Error().Err(err).Str("component", "osHealth").Str("operation", "collectZFSDatasetInfo").Msg("Failed to run zfs list: " + err.Error())
@@ -196,6 +196,10 @@ func collectZFSDatasetInfo() []ZFSDatasetInfo {
 			continue
 		}
 		name := fields[0]
+		if len(fields) > 3 && isExcludedZFSDataset(name, fields[3]) {
+			log.Debug().Str("dataset", name).Msg("Skipping excluded ZFS dataset")
+			continue
+		}
 		usedStr := fields[1]
 		availStr := fields[2]
 		used, err1 := strconv.ParseUint(usedStr, 10, 64)
@@ -217,6 +221,20 @@ func collectZFSDatasetInfo() []ZFSDatasetInfo {
 		})
 	}
 	return datasets
+}
+
+// isExcludedZFSDataset reports whether excluded_mountpoints matches the
+// dataset's mountpoint or name by prefix.
+func isExcludedZFSDataset(name, mountpoint string) bool {
+	for _, excluded := range OsHealthConfig.Excluded_Mountpoints {
+		if excluded == "" {
+			continue
+		}
+		if strings.HasPrefix(mountpoint, excluded) || strings.HasPrefix(name, excluded) {
+			return true
+		}
+	}
+	return false
 }
 
 // ZFSHealth checks the health status of ZFS pools and reports any issues
