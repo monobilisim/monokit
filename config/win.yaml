@@ -43,5 +43,17 @@ services:
 alarm:
   enabled: true
 
+# Days before the Windows activation (or an Evaluation edition) expires that
+# the alarm is sent. The RDS checks use the same limit for the Remote Desktop
+# licensing grace period and for CAL packs that expire.
 license:
   expiration_limit: 30
+  # Remote Desktop Services licensing. On a Remote Desktop Session Host it
+  # alarms when the licensing mode or a usable license server is missing and
+  # the 120-day grace period ends within expiration_limit days (and again when
+  # it has ended: users can then no longer connect). On an RD license server it
+  # alarms when the service is stopped, the server is not activated, no CALs
+  # are installed, all CALs of a kind are issued, a CAL pack expires, or
+  # clients are given temporary licenses. Hosts without these roles are skipped.
+  rds:
+    enabled: true

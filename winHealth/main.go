@@ -178,6 +178,19 @@ func collectHealthData(version string) *HealthData {
 		issues.CheckUp("license", fmt.Sprintf("Windows Lisansı geçerli (%s)", remainingTR))
 	}
 
+	// RDS licensing, on Remote Desktop Session Hosts and RD license servers
+	if runtime.GOOS == "windows" && rdsEnabled() {
+		healthData.RDS = collectRDS()
+		rdsAlarms{
+			identifier: common.Config.Identifier,
+			limit:      licenseLimit(),
+			now:        time.Now(),
+			st:         healthDBStore{},
+			alarms:     commonAlarms{},
+			issues:     redmineIssues{},
+		}.evaluate(healthData.RDS)
+	}
+
 	// Collect system load
 	healthData.SystemLoad = collectSystemLoad()
 

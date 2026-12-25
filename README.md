@@ -301,6 +301,7 @@ If you use Monokit on a place where there is no proper color support, you can di
 - Run `monokit.exe winHealth` from an elevated terminal to collect and report Windows health data.
 - Enable Windows service monitoring by setting `services.enabled: true` in `win.yaml`; use `include`, `exclude`, and `status` lists to scope which services are reported.
 - License expiry alerts use the `license.expiration_limit` value in `win.yaml` (defaults to 30 days).
+- On Remote Desktop Session Hosts and RD license servers, winHealth also checks RDS licensing: a missing licensing mode or license server while the 120-day grace period runs out, a license server that cannot be reached, and on the license server its activation, installed CALs, used-up or expiring CALs and temporary licenses. Turn it off with `license.rds.enabled: false`.
 - On hosts with IIS, run `monokit.exe iisHealth` to check its services, application pools, sites and HTTPS certificates; the daemon runs it automatically. `config/iis.yml` is optional.
 - `monokit.exe versionCheck` reports missing Windows cumulative updates (with the CVEs they fix, and how many concern IIS and Remote Desktop), SQL Server updates and SQL Server / Oracle end of support. Set `cve.api_key` in `versioncheck.yml` to raise NVD's rate limit.
 

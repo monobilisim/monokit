@@ -18,6 +18,7 @@ type HealthData struct {
 	SystemLoad      SystemLoadInfo
 	WindowsServices []WindowsServiceInfo
 	License         LicenseInfo
+	RDS             *RDSInfo `json:"RDS,omitempty"`
 }
 
 // LicenseInfo represents Windows activation status
@@ -118,6 +119,11 @@ func (h *HealthData) RenderCompact() string {
 	}
 
 	if sb.Len() > 0 {
+		sb.WriteString("\n")
+	}
+
+	if h.RDS != nil {
+		sb.WriteString(h.RDS.render())
 		sb.WriteString("\n")
 	}
 
