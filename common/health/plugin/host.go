@@ -3,12 +3,15 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/rpc"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,7 +106,7 @@ func LoadAll(dir string) error {
 
 	loadedCount := 0
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if !isLoadablePlugin(dir, entry) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -156,6 +159,43 @@ func LoadAll(dir string) error {
 	}
 
 	return nil
+}
+
+// Skip updater staging/backup artifacts and non-executable files so concurrent updates do not break LoadAll.
+func isLoadablePlugin(dir string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return false
+	}
+	name := entry.Name()
+	if !isLoadablePluginName(runtime.GOOS, name) {
+		return false
+	}
+	path := filepath.Join(dir, name)
+	info, err := os.Stat(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Debug().Str("path", path).Err(err).Msg("Skipping unreadable plugin entry")
+		}
+		return false
+	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+		return false
+	}
+	return true
+}
+
+func isLoadablePluginName(goos, name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(name, ".") || strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".bak") {
+		return false
+	}
+	if goos == "windows" {
+		return strings.HasSuffix(lower, ".exe")
+	}
+	return true
 }
 
 // CleanupAll shuts down all loaded plugins gracefully

@@ -243,8 +243,8 @@ func DownloadAndExtractPlugin(plugin PluginInfo, pluginDir string) error {
 				return fmt.Errorf("failed to set permissions for plugin %s: %w", plugin.Name, err)
 			}
 
-			// Backup existing plugin if it exists
-			if FileExists(finalPath) {
+			// Windows cannot rename over a running executable; Unix os.Rename replaces finalPath atomically.
+			if runtime.GOOS == "windows" && FileExists(finalPath) {
 				err = os.Rename(finalPath, backupPath)
 				if err != nil {
 					os.Remove(tempPath)
@@ -252,19 +252,16 @@ func DownloadAndExtractPlugin(plugin PluginInfo, pluginDir string) error {
 				}
 			}
 
-			// Move new plugin into place
 			err = os.Rename(tempPath, finalPath)
 			if err != nil {
-				// Try to restore backup
-				if FileExists(backupPath) {
+				if runtime.GOOS == "windows" && FileExists(backupPath) {
 					os.Rename(backupPath, finalPath)
 				}
 				os.Remove(tempPath)
 				return fmt.Errorf("failed to install plugin %s: %w", plugin.Name, err)
 			}
 
-			// Remove backup on success
-			if FileExists(backupPath) {
+			if runtime.GOOS == "windows" && FileExists(backupPath) {
 				os.Remove(backupPath)
 			}
 
