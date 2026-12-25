@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -21,7 +22,40 @@ var nvdAPIBase = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 const (
 	defaultMaxCVEItems = 5
 	nvdRequestTimeout  = 15 * time.Second
+	// nvdPageSize is the most results NVD returns per request.
+	nvdPageSize = 2000
+	// nvdMaxPages bounds the requests for one CPE. An unpatched Windows
+	// Server matches about 5000 CVEs, three pages.
+	nvdMaxPages = 10
+	// maxRedmineCVERows caps the CVE table of a Redmine issue; the alarm and
+	// the issue still give the full count.
+	maxRedmineCVERows = 100
 )
+
+var (
+	nvdThrottleMu  sync.Mutex
+	nvdLastRequest time.Time
+	// nvdSpacing is the pause between two NVD requests: NVD allows 5 requests
+	// in a rolling 30 seconds without an API key and 50 with one. Tests set
+	// it to zero.
+	nvdSpacing = func(withKey bool) time.Duration {
+		if withKey {
+			return 700 * time.Millisecond
+		}
+		return 6500 * time.Millisecond
+	}
+)
+
+// nvdWait spaces the NVD requests of this process out, so a run that checks
+// several apps stays inside the rate limit instead of getting 403s.
+func nvdWait(withKey bool) {
+	nvdThrottleMu.Lock()
+	defer nvdThrottleMu.Unlock()
+	if wait := time.Until(nvdLastRequest.Add(nvdSpacing(withKey))); wait > 0 {
+		time.Sleep(wait)
+	}
+	nvdLastRequest = time.Now()
+}
 
 // cveProductCPEMap maps endoflife.date product slugs to NVD CPE vendor:product pairs.
 var cveProductCPEMap = map[string][]string{
@@ -49,6 +83,8 @@ var cveProductCPEMap = map[string][]string{
 	"opensearch":            {"opensearch:opensearch"},
 	"php":                   {"php:php"},
 	"eclipse-temurin":       {"eclipse:temurin", "oracle:openjdk"},
+	"oracle-database":       {"oracle:database_server"},
+	// SQL Server has one NVD product per release; see sqlServerCPEProduct.
 }
 
 var cpeVersionRegex = regexp.MustCompile(`^v?(\d+(?:\.\d+)*)`)
@@ -70,8 +106,11 @@ type CVEItem struct {
 	Severity string
 	// URL is the advisory page; NVD's when empty.
 	URL string
-	// FixedVersion is the package version fixing it, for distro advisories.
+	// FixedVersion is the version fixing it: the package version for distro
+	// advisories, the build for Windows and SQL Server.
 	FixedVersion string
+	// Summary is NVD's English description.
+	Summary string
 }
 
 func (c CVEItem) link() string {
@@ -100,9 +139,31 @@ type nvdVulnerability struct {
 }
 
 type nvdCVE struct {
-	ID         string     `json:"id"`
-	VulnStatus string     `json:"vulnStatus"`
-	Metrics    nvdMetrics `json:"metrics"`
+	ID             string             `json:"id"`
+	VulnStatus     string             `json:"vulnStatus"`
+	Metrics        nvdMetrics         `json:"metrics"`
+	Descriptions   []nvdDescription   `json:"descriptions"`
+	Configurations []nvdConfiguration `json:"configurations"`
+}
+
+type nvdDescription struct {
+	Lang  string `json:"lang"`
+	Value string `json:"value"`
+}
+
+type nvdConfiguration struct {
+	Nodes []struct {
+		CPEMatch []nvdCPEMatch `json:"cpeMatch"`
+	} `json:"nodes"`
+}
+
+type nvdCPEMatch struct {
+	Vulnerable            bool   `json:"vulnerable"`
+	Criteria              string `json:"criteria"`
+	VersionStartIncluding string `json:"versionStartIncluding"`
+	VersionStartExcluding string `json:"versionStartExcluding"`
+	VersionEndExcluding   string `json:"versionEndExcluding"`
+	VersionEndIncluding   string `json:"versionEndIncluding"`
 }
 
 type nvdMetrics struct {
@@ -131,65 +192,38 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		return CVEResult{Incomplete: true}
 	}
 
-	cpes, ok := cveProductCPEMap[productSlug]
-	if !ok || len(cpes) == 0 {
+	cpeVersion := normalizeVersionForCPE(version)
+	if cpeVersion == "" {
 		return CVEResult{Incomplete: true}
 	}
 
-	cpeVersion := normalizeVersionForCPE(version)
-	if cpeVersion == "" {
+	if productSlug == "mssqlserver" {
+		product, ok := sqlServerCPEProduct(cpeVersion)
+		if !ok {
+			return CVEResult{Incomplete: true}
+		}
+		return fetchNVDAll(client, "a", "microsoft:"+product, cpeVersion)
+	}
+
+	cpes, ok := cveProductCPEMap[productSlug]
+	if !ok || len(cpes) == 0 {
 		return CVEResult{Incomplete: true}
 	}
 	incomplete := false
 
 	nvdClient := ensureNVDClient(client)
-	apiKey := strings.TrimSpace(VersionCheckConfig.CVE.APIKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("NVD_API_KEY"))
-	}
+	apiKey := nvdAPIKey()
 
 	deduped := make(map[string]CVEItem)
 	maxTotal := 0
 
 	for _, vendorProduct := range cpes {
 		cpeName := fmt.Sprintf("cpe:2.3:a:%s:%s:*:*:*:*:*:*:*", vendorProduct, cpeVersion)
-		reqURL := fmt.Sprintf("%s?cpeName=%s&isVulnerable&resultsPerPage=2000", nvdAPIBase, url.QueryEscape(cpeName))
+		reqURL := fmt.Sprintf("%s?cpeName=%s&isVulnerable&resultsPerPage=%d", nvdAPIBase, url.QueryEscape(cpeName), nvdPageSize)
 
-		req, err := http.NewRequest("GET", reqURL, nil)
+		parsed, err := nvdGet(nvdClient, reqURL, apiKey)
 		if err != nil {
-			log.Debug().Err(err).Str("product", productSlug).Str("cpe", cpeName).Msg("Failed to build NVD API request")
-			incomplete = true
-			continue
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "Monokit/1.0")
-		if apiKey != "" {
-			req.Header.Set("apiKey", apiKey)
-		}
-
-		resp, err := nvdClient.Do(req)
-		if err != nil {
-			log.Debug().Err(err).Str("product", productSlug).Str("cpe", cpeName).Msg("Failed to query NVD API")
-			incomplete = true
-			continue
-		}
-
-		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			log.Warn().Int("status", resp.StatusCode).Str("product", productSlug).Str("cpe", cpeName).Msg("Non-200 response from NVD API")
-			incomplete = true
-			continue
-		}
-		if readErr != nil {
-			log.Debug().Err(readErr).Str("product", productSlug).Msg("Failed to read NVD API response")
-			incomplete = true
-			continue
-		}
-
-		var parsed nvdResponse
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			log.Debug().Err(err).Str("product", productSlug).Msg("Failed to parse NVD API response")
+			log.Warn().Err(err).Str("product", productSlug).Str("cpe", cpeName).Msg("NVD API query failed")
 			incomplete = true
 			continue
 		}
@@ -199,17 +233,10 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		}
 
 		for _, v := range parsed.Vulnerabilities {
-			if v.CVE.ID == "" || strings.EqualFold(v.CVE.VulnStatus, "Rejected") || strings.EqualFold(v.CVE.VulnStatus, "Deferred") {
+			item, ok := cveItemFrom(v.CVE)
+			if !ok {
 				continue
 			}
-
-			score, severity := extractCVSS(v.CVE.Metrics)
-			item := CVEItem{
-				ID:       v.CVE.ID,
-				Score:    score,
-				Severity: severity,
-			}
-
 			if existing, exists := deduped[item.ID]; !exists || item.Score > existing.Score {
 				deduped[item.ID] = item
 			}
@@ -220,18 +247,7 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		return CVEResult{Incomplete: incomplete}
 	}
 
-	items := make([]CVEItem, 0, len(deduped))
-	for _, item := range deduped {
-		items = append(items, item)
-	}
-
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Score != items[j].Score {
-			return items[i].Score > items[j].Score
-		}
-		return items[i].ID > items[j].ID
-	})
-
+	items := sortedCVEItems(deduped)
 	total := len(items)
 	if maxTotal > total {
 		total = maxTotal
@@ -242,6 +258,169 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		Total:      total,
 		Incomplete: incomplete,
 	}
+}
+
+// fetchNVDAll returns every CVE NVD lists for one CPE name, across result
+// pages, each with the version that fixes it for the given version when NVD
+// records one. part is the CPE part: "a" for applications, "o" for operating
+// systems. The result is Incomplete when a page failed or more pages remain.
+func fetchNVDAll(client *http.Client, part, vendorProduct, version string) CVEResult {
+	if VersionCheckConfig.CVE.Disabled {
+		return CVEResult{Incomplete: true}
+	}
+	cpeName := fmt.Sprintf("cpe:2.3:%s:%s:%s:*:*:*:*:*:*:*", part, vendorProduct, version)
+	nvdClient := ensureNVDClient(client)
+	apiKey := nvdAPIKey()
+
+	deduped := make(map[string]CVEItem)
+	total, start, incomplete := 0, 0, false
+	for page := 0; ; page++ {
+		if page == nvdMaxPages {
+			incomplete = true
+			break
+		}
+		reqURL := fmt.Sprintf("%s?cpeName=%s&isVulnerable&resultsPerPage=%d&startIndex=%d", nvdAPIBase, url.QueryEscape(cpeName), nvdPageSize, start)
+		parsed, err := nvdGet(nvdClient, reqURL, apiKey)
+		if err != nil {
+			log.Warn().Err(err).Str("cpe", cpeName).Int("start", start).Msg("NVD API query failed")
+			incomplete = true
+			break
+		}
+		total = parsed.TotalResults
+		added := 0
+		for _, v := range parsed.Vulnerabilities {
+			item, ok := cveItemFrom(v.CVE)
+			if !ok {
+				continue
+			}
+			item.FixedVersion = nvdFixedVersion(v.CVE.Configurations, vendorProduct, version)
+			if _, exists := deduped[item.ID]; !exists {
+				added++
+			}
+			deduped[item.ID] = item
+		}
+		start += len(parsed.Vulnerabilities)
+		// A page with nothing new means NVD ignored startIndex; stop rather
+		// than ask for the same page again.
+		if start >= total || len(parsed.Vulnerabilities) == 0 || added == 0 {
+			break
+		}
+	}
+
+	if start < total {
+		incomplete = true
+	}
+	items := sortedCVEItems(deduped)
+	return CVEResult{Items: items, Total: max(total, len(items)), Incomplete: incomplete}
+}
+
+// nvdFixedVersion returns the lowest version ending a vulnerable range of
+// vendorProduct that contains version, or "" when NVD lists no such range,
+// e.g. when it names the affected versions one by one.
+func nvdFixedVersion(configs []nvdConfiguration, vendorProduct, version string) string {
+	fixed := ""
+	for _, cfg := range configs {
+		for _, node := range cfg.Nodes {
+			for _, m := range node.CPEMatch {
+				if !m.Vulnerable || m.VersionEndExcluding == "" || cpeVendorProduct(m.Criteria) != vendorProduct {
+					continue
+				}
+				if m.VersionStartIncluding != "" && compareVersions(version, m.VersionStartIncluding) < 0 {
+					continue
+				}
+				if m.VersionStartExcluding != "" && compareVersions(version, m.VersionStartExcluding) <= 0 {
+					continue
+				}
+				if compareVersions(version, m.VersionEndExcluding) >= 0 {
+					continue
+				}
+				if fixed == "" || compareVersions(m.VersionEndExcluding, fixed) < 0 {
+					fixed = m.VersionEndExcluding
+				}
+			}
+		}
+	}
+	return fixed
+}
+
+// cpeVendorProduct returns the vendor:product of a CPE 2.3 name.
+func cpeVendorProduct(cpe string) string {
+	f := strings.Split(cpe, ":")
+	if len(f) < 5 {
+		return ""
+	}
+	return f[3] + ":" + f[4]
+}
+
+func nvdAPIKey() string {
+	if key := strings.TrimSpace(VersionCheckConfig.CVE.APIKey); key != "" {
+		return key
+	}
+	return strings.TrimSpace(os.Getenv("NVD_API_KEY"))
+}
+
+// nvdGet runs one NVD API request, paced by nvdWait.
+func nvdGet(client *http.Client, reqURL, apiKey string) (nvdResponse, error) {
+	var parsed nvdResponse
+	req, err := http.NewRequest("GET", reqURL, nil)
+	if err != nil {
+		return parsed, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Monokit/1.0")
+	if apiKey != "" {
+		req.Header.Set("apiKey", apiKey)
+	}
+
+	nvdWait(apiKey != "")
+	resp, err := client.Do(req)
+	if err != nil {
+		return parsed, err
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return parsed, fmt.Errorf("NVD API returned %s", resp.Status)
+	}
+	if readErr != nil {
+		return parsed, fmt.Errorf("reading NVD API response: %w", readErr)
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return parsed, fmt.Errorf("parsing NVD API response: %w", err)
+	}
+	return parsed, nil
+}
+
+// cveItemFrom turns an NVD record into a CVEItem; rejected and deferred
+// records are dropped.
+func cveItemFrom(c nvdCVE) (CVEItem, bool) {
+	if c.ID == "" || strings.EqualFold(c.VulnStatus, "Rejected") || strings.EqualFold(c.VulnStatus, "Deferred") {
+		return CVEItem{}, false
+	}
+	score, severity := extractCVSS(c.Metrics)
+	item := CVEItem{ID: c.ID, Score: score, Severity: severity}
+	for _, d := range c.Descriptions {
+		if d.Lang == "en" {
+			item.Summary = d.Value
+			break
+		}
+	}
+	return item, true
+}
+
+// sortedCVEItems orders CVEs by score, highest first.
+func sortedCVEItems(byID map[string]CVEItem) []CVEItem {
+	items := make([]CVEItem, 0, len(byID))
+	for _, item := range byID {
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Score != items[j].Score {
+			return items[i].Score > items[j].Score
+		}
+		return items[i].ID > items[j].ID
+	})
+	return items
 }
 
 func ensureNVDClient(client *http.Client) *http.Client {
@@ -392,10 +571,14 @@ func formatCVERedmineDescription(identifier, appName, currentVersion, latestVers
 		fmt.Fprintf(&sb, "**Özet:** %d CVE\n\n", total)
 	}
 
-	writeCVETable(&sb, res.Items)
+	listed := res.Items
+	if len(listed) > maxRedmineCVERows {
+		listed = listed[:maxRedmineCVERows]
+	}
+	writeCVETable(&sb, listed)
 
-	if res.Total > len(res.Items) {
-		fmt.Fprintf(&sb, "\n_(Toplam %d CVE'den %d tanesi listelendi.)_", res.Total, len(res.Items))
+	if total > len(listed) {
+		fmt.Fprintf(&sb, "\n_(Toplam %d CVE'den en yüksek puanlı %d tanesi listelendi.)_", total, len(listed))
 	}
 
 	return sb.String()

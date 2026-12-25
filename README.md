@@ -103,6 +103,11 @@ These core tools will be available in every monokit installation.
     - Tracks the Z-Push core version from `/opt/z-push/version` and alarms once per
       release when a newer one is published on GitHub (Z-Hub/Z-Push). The Zimbra
       backend release is not tracked; only the core.
+    - On Windows it tracks the Windows Server build (which also covers IIS and Remote
+      Desktop, patched by cumulative updates), every SQL Server instance and every
+      Oracle Database home. It alarms when later cumulative updates fix known CVEs of
+      the running Windows build, when a newer SQL Server GDR/CU build is out, and once
+      when an SQL Server or Oracle release is past its end of support.
     - Config: `/etc/mono/global.yaml`
 
 ## Tools
@@ -297,6 +302,7 @@ If you use Monokit on a place where there is no proper color support, you can di
 - Enable Windows service monitoring by setting `services.enabled: true` in `win.yaml`; use `include`, `exclude`, and `status` lists to scope which services are reported.
 - License expiry alerts use the `license.expiration_limit` value in `win.yaml` (defaults to 30 days).
 - On hosts with IIS, run `monokit.exe iisHealth` to check its services, application pools, sites and HTTPS certificates; the daemon runs it automatically. `config/iis.yml` is optional.
+- `monokit.exe versionCheck` reports missing Windows cumulative updates (with the CVEs they fix, and how many concern IIS and Remote Desktop), SQL Server updates and SQL Server / Oracle end of support. Set `cve.api_key` in `versioncheck.yml` to raise NVD's rate limit.
 
 ---
 

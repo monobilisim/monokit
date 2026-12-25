@@ -243,6 +243,12 @@ func VersionCheck(cmd *cobra.Command, args []string) {
 	// Helm releases (opt-in, cluster-wide)
 	HelmCheck()
 
+	// Windows Server (also covers IIS and Remote Desktop), SQL Server and
+	// Oracle Database; Windows only
+	WindowsServerCheck()
+	SQLServerCheck()
+	OracleCheck()
+
 	allApps := append([]AppVersion{}, notUpdated...)
 	allApps = append(allApps, updated...)
 	CheckLatestVersions(allApps)

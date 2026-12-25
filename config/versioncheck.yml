@@ -1,6 +1,6 @@
 # Optional configuration for the versionCheck component.
-# Every check in versionCheck works without this file; it only gates the
-# cluster-wide Helm check below.
+# Every check in versionCheck works without this file; it gates the
+# cluster-wide Helm check and tunes the CVE lookups below.
 
 helm:
   # Track the chart version of every deployed Helm release.
@@ -27,3 +27,17 @@ helm:
   #   RKE2: /etc/rancher/rke2/rke2.yaml
   #   k3s:  /etc/rancher/k3s/k3s.yaml
   kubeconfig: ""
+
+cve:
+  # Skip the NVD / OSV CVE lookups. On Windows this also turns off the
+  # missing-cumulative-update check, which is based on them.
+  disabled: false
+
+  # NVD API key (https://nvd.nist.gov/developers/request-an-api-key). Without
+  # one NVD allows 5 requests per 30 seconds and monokit spaces its requests
+  # out to stay inside that; an unpatched Windows Server needs three. The
+  # NVD_API_KEY environment variable is used when this is empty.
+  api_key: ""
+
+  # How many CVEs an alarm lists; the full count is always given.
+  max_items: 5

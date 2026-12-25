@@ -25,6 +25,8 @@ func TestMain(m *testing.M) {
 	os.Setenv("XDG_STATE_HOME", dir)
 	// Keep the tests independent of the packages installed on this host.
 	lookupPackage = func(string, string, string) *installedPackage { return nil }
+	// The local test servers have no rate limit.
+	nvdSpacing = func(bool) time.Duration { return 0 }
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
