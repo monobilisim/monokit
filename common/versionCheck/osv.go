@@ -52,6 +52,12 @@ func checkDistroPackage(client *http.Client, app AppVersion, productSlug, key st
 	}
 
 	fixable, unfixed, err := fetchDistroCVEs(ensureNVDClient(client), pkg)
+	if err == nil && pkg.ELTSRelease != "" {
+		var fixes map[string]string
+		if fixes, err = fetchELAFixes(ensureNVDClient(client), pkg.ELTSRelease, pkg.Source); err == nil {
+			fixable, unfixed = applyELAFixes(pkg, fixes, fixable, unfixed)
+		}
+	}
 	if err != nil {
 		// Unknown is not "nothing to fix": leave the state for the next run.
 		log.Warn().Err(err).Str("app", app.Name).Str("package", pkg.Source).Msg("Failed to query distro advisories")

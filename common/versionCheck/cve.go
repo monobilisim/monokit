@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -152,7 +153,8 @@ type nvdDescription struct {
 }
 
 type nvdConfiguration struct {
-	Nodes []struct {
+	Operator string `json:"operator"`
+	Nodes    []struct {
 		CPEMatch []nvdCPEMatch `json:"cpeMatch"`
 	} `json:"nodes"`
 }
@@ -228,11 +230,12 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 			continue
 		}
 
-		if parsed.TotalResults > maxTotal {
-			maxTotal = parsed.TotalResults
-		}
-
+		skipped := 0
 		for _, v := range parsed.Vulnerabilities {
+			if hostOS != "windows" && windowsOnly(v.CVE.Configurations, vendorProduct) {
+				skipped++
+				continue
+			}
 			item, ok := cveItemFrom(v.CVE)
 			if !ok {
 				continue
@@ -241,6 +244,7 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 				deduped[item.ID] = item
 			}
 		}
+		maxTotal = max(maxTotal, parsed.TotalResults-skipped)
 	}
 
 	if len(deduped) == 0 {
@@ -258,6 +262,40 @@ func fetchCVEsForProduct(client *http.Client, productSlug, version string) CVERe
 		Total:      total,
 		Incomplete: incomplete,
 	}
+}
+
+// hostOS is a variable so tests can stand in for other platforms.
+var hostOS = runtime.GOOS
+
+// windowsOnly reports whether NVD lists vendorProduct as vulnerable only in
+// combination with Windows: every configuration naming it also requires a
+// platform, and that is always Windows. The API's cpeName filter matches the
+// product alone and ignores this condition.
+func windowsOnly(configs []nvdConfiguration, vendorProduct string) bool {
+	found := false
+	for _, cfg := range configs {
+		names, onWindows := false, false
+		for _, node := range cfg.Nodes {
+			windows := len(node.CPEMatch) > 0
+			for _, m := range node.CPEMatch {
+				if m.Vulnerable && cpeVendorProduct(m.Criteria) == vendorProduct {
+					names = true
+				}
+				if m.Vulnerable || !strings.HasPrefix(m.Criteria, "cpe:2.3:o:microsoft:windows") {
+					windows = false
+				}
+			}
+			onWindows = onWindows || windows
+		}
+		if !names {
+			continue
+		}
+		if cfg.Operator != "AND" || !onWindows {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // fetchNVDAll returns every CVE NVD lists for one CPE name, across result

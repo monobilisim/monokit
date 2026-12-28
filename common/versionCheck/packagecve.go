@@ -21,6 +21,8 @@ import (
 //
 //   - a package the distribution built is judged on the distribution's own
 //     advisories (OSV), which also know which CVEs never affected its build;
+//   - a Debian package on a host using Freexian's Extended LTS archive is
+//     judged on Freexian's advisories as well, see elts.go;
 //   - a package from a third-party repository (sury, remi, pgdg, ...) ships
 //     the upstream version, so NVD applies, minus the CVEs its changelog
 //     records as fixed;
@@ -34,6 +36,9 @@ type installedPackage struct {
 	// Ecosystem is the OSV ecosystem (e.g. Debian:13, Rocky Linux:9) when the
 	// distribution built the package, "" otherwise.
 	Ecosystem string
+	// ELTSRelease is the Debian codename (e.g. buster) when Freexian's
+	// Extended LTS archive maintains the package on this host, "" otherwise.
+	ELTSRelease string
 	// FixedCVEs holds the CVE IDs the changelog of a non-distro package
 	// records as fixed.
 	FixedCVEs map[string]bool
@@ -92,13 +97,37 @@ func dpkgPackage(path, wantUpstream string) *installedPackage {
 
 	pkg := &installedPackage{Name: name, Source: source, Version: version}
 	if d := hostDistro(); d.AptOrigin != "" {
-		if policy, err := aptCache("policy", name); err == nil && aptFromOrigin(policy, aptOrigins(), d.AptOrigin) {
-			pkg.Ecosystem = d.Ecosystem
+		if policy, err := aptCache("policy", name); err == nil && pkg.setDistro(d, policy, aptOrigins()) {
 			return pkg
 		}
 	}
 	pkg.FixedCVEs = dpkgChangelogCVEs(name)
 	return pkg
+}
+
+// setDistro marks the package as built by the distribution, going by apt-cache
+// policy's output for it, and reports whether it was. Freexian's Extended LTS
+// builds count as Debian's. A package still at Debian's last build is under
+// Extended LTS too once the host uses that archive: the next fix comes from it.
+func (pkg *installedPackage) setDistro(d distro, policy string, origins map[string]string) bool {
+	elts := d.AptOrigin == "Debian" && d.Codename != "" && hasOrigin(origins, eltsAptLabel)
+	if !aptFromOrigin(policy, origins, d.AptOrigin) && !(elts && aptFromOrigin(policy, origins, eltsAptLabel)) {
+		return false
+	}
+	pkg.Ecosystem = d.Ecosystem
+	if elts {
+		pkg.ELTSRelease = d.Codename
+	}
+	return true
+}
+
+func hasOrigin(origins map[string]string, origin string) bool {
+	for _, o := range origins {
+		if o == origin {
+			return true
+		}
+	}
+	return false
 }
 
 func rpmPackage(path, wantUpstream string) *installedPackage {
@@ -219,6 +248,7 @@ type distro struct {
 	Ecosystem string
 	AptOrigin string
 	RPMVendor string
+	Codename  string // Debian only
 }
 
 var hostDistro = sync.OnceValue(func() distro {
@@ -237,6 +267,10 @@ var hostDistro = sync.OnceValue(func() distro {
 	return distroFor(vals["ID"], vals["VERSION_ID"], vals["VERSION"])
 })
 
+// debianCodenameRegex matches the codename in os-release's VERSION,
+// "10 (buster)".
+var debianCodenameRegex = regexp.MustCompile(`\((\w+)\)`)
+
 func distroFor(id, versionID, version string) distro {
 	if versionID == "" {
 		return distro{} // Debian testing/sid
@@ -244,7 +278,11 @@ func distroFor(id, versionID, version string) distro {
 	major, _, _ := strings.Cut(versionID, ".")
 	switch id {
 	case "debian":
-		return distro{Ecosystem: "Debian:" + versionID, AptOrigin: "Debian"}
+		d := distro{Ecosystem: "Debian:" + versionID, AptOrigin: "Debian"}
+		if m := debianCodenameRegex.FindStringSubmatch(version); m != nil {
+			d.Codename = m[1]
+		}
+		return d
 	case "ubuntu":
 		if strings.Contains(version, "LTS") {
 			return distro{Ecosystem: "Ubuntu:" + versionID + ":LTS", AptOrigin: "Ubuntu"}
@@ -266,7 +304,8 @@ func aptCache(args ...string) (string, error) {
 }
 
 // aptOrigins maps each apt package index, keyed as apt-cache prints it, to
-// the Origin of its Release file. apt-cache policy without arguments lists
+// the Origin of its Release file, or to eltsAptLabel for Freexian's Extended
+// LTS archive. apt-cache policy without arguments lists
 // them:
 //
 //	500 http://deb.debian.org/debian-security trixie-security/main amd64 Packages
@@ -289,6 +328,10 @@ func parseAptOrigins(out string) map[string]string {
 			for _, kv := range strings.Split(rest, ",") {
 				if o, ok := strings.CutPrefix(kv, "o="); ok && current != "" {
 					origins[current] = o
+				}
+				if kv == "l="+eltsAptLabel && current != "" {
+					origins[current] = eltsAptLabel
+					break
 				}
 			}
 			continue
