@@ -64,6 +64,7 @@ These core tools will be available in every monokit installation.
 
 - shutdownNotifier
   - Notifies of a poweroff/poweron through the Slack webhook.
+  - On Windows, `monokit.exe shutdownNotifier install` sets it up as a service; see [Windows](#windows).
 
 - sshNotifier
     - Notifies of a successful SSH login/logout through the Slack webhook.
@@ -303,6 +304,7 @@ If you use Monokit on a place where there is no proper color support, you can di
 - License expiry alerts use the `license.expiration_limit` value in `win.yaml` (defaults to 30 days).
 - On Remote Desktop Session Hosts and RD license servers, winHealth also checks RDS licensing: a missing licensing mode or license server while the 120-day grace period runs out, a license server that cannot be reached, and on the license server its activation, installed CALs, used-up or expiring CALs and temporary licenses. Turn it off with `license.rds.enabled: false`.
 - On hosts with IIS, run `monokit.exe iisHealth` to check its services, application pools, sites and HTTPS certificates; the daemon runs it automatically. `config/iis.yml` is optional.
+- Run `monokit.exe shutdownNotifier install` from an elevated terminal to get an alarm when the server shuts down or restarts and when it is up again. It installs the `monokit-shutdown-notifier` service (`shutdownNotifier remove` takes it away). A hard power-off or crash sends no shutdown alarm, only the one when the server is up again. The service reads `global.yml` when it starts, so restart it after changing the alarm settings.
 - `monokit.exe versionCheck` reports missing Windows cumulative updates (with the CVEs they fix, and how many concern IIS and Remote Desktop), SQL Server updates and SQL Server / Oracle end of support. Set `cve.api_key` in `versioncheck.yml` to raise NVD's rate limit.
 
 ---

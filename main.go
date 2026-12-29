@@ -399,6 +399,8 @@ func main() {
 
 	shutdownNotifierCmd.Flags().BoolP("poweron", "1", false, "Power On")
 	shutdownNotifierCmd.Flags().BoolP("poweroff", "0", false, "Power Off")
+	shutdownNotifierCmd.AddCommand(shutdownNotifier.InstallCmd)
+	shutdownNotifierCmd.AddCommand(shutdownNotifier.RemoveCmd)
 
 	/// SSH Notifier
 	RootCmd.AddCommand(sshNotifierCmd)
