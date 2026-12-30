@@ -23,6 +23,7 @@ func windowsOSInfo() (windowsHostInfo, error) {
 	var info windowsHostInfo
 	info.ProductName, _, _ = k.GetStringValue("ProductName")
 	info.DisplayVersion, _, _ = k.GetStringValue("DisplayVersion")
+	info.EditionID, _, _ = k.GetStringValue("EditionID")
 	info.InstallationType, _, _ = k.GetStringValue("InstallationType")
 	build, _, err := k.GetStringValue("CurrentBuildNumber")
 	if err != nil {

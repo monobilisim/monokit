@@ -26,6 +26,7 @@ import (
 type windowsHostInfo struct {
 	ProductName      string
 	DisplayVersion   string
+	EditionID        string
 	InstallationType string // "Server", "Server Core" or "Client"
 	Build            int
 	UBR              int
