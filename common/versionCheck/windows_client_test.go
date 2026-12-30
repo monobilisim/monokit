@@ -89,3 +89,16 @@ func TestWindowsClientAndServerBuildSeparation(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsClientFixableCVEs_DropsCrossBranchFixes(t *testing.T) {
+	items := []CVEItem{
+		{ID: "CVE-2024-38140", FixedVersion: "10.0.22000.3147"},
+		{ID: "CVE-2024-43599", FixedVersion: "10.0.22000.3260"},
+		{ID: "CVE-2023-28252", FixedVersion: "10.0.22621.1555"},
+		{ID: "CVE-2013-3900"},
+	}
+	fixable, target := windowsClientFixableCVEs(items, "10.0.22000.2538")
+	if len(fixable) != 2 || target != "10.0.22000.3260" {
+		t.Fatalf("got %d fixable, target %q; want 2 and 10.0.22000.3260", len(fixable), target)
+	}
+}

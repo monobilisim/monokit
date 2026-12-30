@@ -178,7 +178,7 @@ func checkWindowsClient(client *http.Client, app AppVersion, rel windowsClientRe
 			log.Warn().Str("app", app.Name).Str("build", current).Msg("Could not get the full CVE list for this Windows build; retrying next run")
 			return
 		}
-		fixable, target := windowsFixableCVEs(res.Items)
+		fixable, target := windowsClientFixableCVEs(res.Items, current)
 
 		switch {
 		case len(fixable) > 0:
@@ -212,6 +212,34 @@ func checkWindowsClient(client *http.Client, app AppVersion, rel windowsClientRe
 	}
 }
 
+func windowsBuildPrefix(version string) string {
+	parts := strings.Split(version, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	return strings.Join(parts[:3], ".") + "."
+}
+
+// windowsClientFixableCVEs drops cross-branch NVD versionEndExcluding entries (e.g. 22H2 builds on a 21H2 record).
+func windowsClientFixableCVEs(items []CVEItem, current string) ([]CVEItem, string) {
+	prefix := windowsBuildPrefix(current)
+	var fixable []CVEItem
+	target := ""
+	for _, item := range items {
+		if item.FixedVersion == "" {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(item.FixedVersion, prefix) {
+			continue
+		}
+		fixable = append(fixable, item)
+		if target == "" || compareVersions(item.FixedVersion, target) > 0 {
+			target = item.FixedVersion
+		}
+	}
+	return fixable, target
+}
+
 func sendWindowsClientUpdateAlarm(appName, current, target string, fixable []CVEItem, eolNote, eolTarget, issueService string) {
 	identifier := monocommon.Config.Identifier
 	res := CVEResult{Items: fixable, Total: len(fixable)}
@@ -238,7 +266,7 @@ func sendWindowsClientUpdateAlarm(appName, current, target string, fixable []CVE
 	if eolNote != "" {
 		description += "\n**Destek Durumu:** " + eolNote
 		if eolTarget != "" {
-			description += " (Desteklenen güncel sürüm: " + eolTarget + " — bu dala yükselmek için yerinde sürüm yükseltmesi gerekir.)"
+			description += " (Desteklenen güncel sürüm: " + eolTarget + ", bu dala yükselmek için yerinde sürüm yükseltmesi gerekir.)"
 		}
 	}
 	if len(roleNotes) > 0 {
