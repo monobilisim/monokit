@@ -722,7 +722,7 @@ func CollectPodHealth(nodes []NodeHealthInfo) ([]PodHealthInfo, []FailedWorkload
 			containerAlarmKey := fmt.Sprintf("%s-%s-%s_container_status", pod.Namespace, pod.Name, cs.Name)
 			if grouped {
 				// Summarized per workload.
-			} else if !containerInfo.IsReady && containerInfo.State != "Terminated" && containerInfo.Reason != "Completed" { // Avoid alarming for completed containers
+			} else if !containerInfo.IsReady {
 				alarmMsg := fmt.Sprintf("Container '%s' in pod '%s/%s' is in state %s (Reason: %s, Message: %s)",
 					cs.Name, pod.Namespace, pod.Name, containerInfo.State, containerInfo.Reason, containerInfo.Message)
 				clusterAlarmCheckDown(containerAlarmKey, alarmMsg)
@@ -769,7 +769,7 @@ func CollectPodHealth(nodes []NodeHealthInfo) ([]PodHealthInfo, []FailedWorkload
 			initContainerAlarmKey := fmt.Sprintf("%s-%s-%s_init_container_status", pod.Namespace, pod.Name, ics.Name)
 			if grouped {
 				// Summarized per workload.
-			} else if !initContainerInfo.IsReady && initContainerInfo.State != "Terminated" && initContainerInfo.Reason != "Completed" {
+			} else if !initContainerInfo.IsReady {
 				alarmMsg := fmt.Sprintf("Init container '%s' in pod '%s/%s' is in state %s (Reason: %s, Message: %s)",
 					ics.Name, pod.Namespace, pod.Name, initContainerInfo.State, initContainerInfo.Reason, initContainerInfo.Message)
 				clusterAlarmCheckDown(initContainerAlarmKey, alarmMsg)
