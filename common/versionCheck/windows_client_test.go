@@ -29,7 +29,10 @@ func TestMatchWindowsClientCycle(t *testing.T) {
 		{"win11 enterprise", "11-21h2", "Enterprise", "11-21h2-e"},
 		{"win11 education", "11-21h2", "Education", "11-21h2-e"},
 		{"win11 ltsc", "11-24h2", "EnterpriseS", "11-24h2-e-lts"},
+		{"win11 ltsc eval", "11-24h2", "EnterpriseSEval", "11-24h2-e-lts"},
 		{"win11 iot ltsc", "11-24h2", "IoTEnterpriseS", "11-24h2-iot-lts"},
+		{"win11 iot ltsc eval", "11-24h2", "IoTEnterpriseSEval", "11-24h2-iot-lts"},
+		{"win11 iot enterprise", "11-26h2", "IoTEnterprise", "11-26h2-e"},
 		{"win10 22h2 single cycle", "10-22h2", "Professional", "10-22h2"},
 	}
 	for _, tt := range tests {
@@ -100,5 +103,16 @@ func TestWindowsClientFixableCVEs_DropsCrossBranchFixes(t *testing.T) {
 	fixable, target := windowsClientFixableCVEs(items, "10.0.22000.2538")
 	if len(fixable) != 2 || target != "10.0.22000.3260" {
 		t.Fatalf("got %d fixable, target %q; want 2 and 10.0.22000.3260", len(fixable), target)
+	}
+}
+
+func TestWindowsClientEOLCVEs_DropsCrossBranchFixesKeepsUnfixed(t *testing.T) {
+	items := []CVEItem{
+		{ID: "CVE-2023-28252", FixedVersion: "10.0.22621.1555"},
+		{ID: "CVE-2021-40462"},
+	}
+	res := windowsClientEOLCVEs(items, "10.0.22000.3147")
+	if res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != "CVE-2021-40462" {
+		t.Fatalf("got total=%d items=%+v; want 1 unfixed CVE", res.Total, res.Items)
 	}
 }

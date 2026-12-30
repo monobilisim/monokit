@@ -57,7 +57,7 @@ func windowsClientReleaseByName(name string) (windowsClientRelease, bool) {
 
 const windowsClientStoreKey = "windows_client"
 
-// WindowsClientCheck records non-Server Windows builds using CurrentBuildNumber because Windows 11 keeps "Windows 10" in ProductName.
+// WindowsClientCheck records Client Windows builds using CurrentBuildNumber because Windows 11 keeps "Windows 10" in ProductName.
 func WindowsClientCheck() {
 	if runtime.GOOS != "windows" {
 		return
@@ -68,7 +68,10 @@ func WindowsClientCheck() {
 		addToVersionErrors(fmt.Errorf("Windows Client: %w", err))
 		return
 	}
-	if strings.HasPrefix(info.InstallationType, "Server") {
+	if !strings.EqualFold(strings.TrimSpace(info.InstallationType), "Client") {
+		if strings.TrimSpace(info.InstallationType) == "" {
+			log.Warn().Str("product", info.ProductName).Int("build", info.Build).Msg("Windows InstallationType is empty; skipping client update check")
+		}
 		return
 	}
 	rel, ok := windowsClientReleases[info.Build]
@@ -76,18 +79,35 @@ func WindowsClientCheck() {
 		log.Warn().Str("product", info.ProductName).Int("build", info.Build).Msg("Unknown Windows client build; skipping its update check")
 		return
 	}
+	if strings.TrimSpace(info.EditionID) == "" {
+		log.Warn().Str("product", info.ProductName).Int("build", info.Build).Msg("Windows EditionID is empty; defaulting to workstation EOL track")
+	}
 	windowsHost = info
 	recordVersion(rel.Name, windowsClientStoreKey, info.version())
 }
 
-func windowsClientEditionSuffixes(editionID string) []string {
+func windowsClientEditionTrack(editionID string) string {
 	ed := strings.ToLower(strings.TrimSpace(editionID))
+	isLTS := strings.Contains(ed, "enterprises") || strings.Contains(ed, "lts")
 	switch {
-	case strings.Contains(ed, "iot") && (strings.Contains(ed, "enterprises") || strings.Contains(ed, "lts")):
+	case strings.Contains(ed, "iot") && isLTS:
+		return "iot-lts"
+	case isLTS:
+		return "e-lts"
+	case strings.Contains(ed, "enterprise") || strings.HasPrefix(ed, "education"):
+		return "e"
+	default:
+		return "w"
+	}
+}
+
+func windowsClientEditionSuffixes(editionID string) []string {
+	switch windowsClientEditionTrack(editionID) {
+	case "iot-lts":
 		return []string{"-iot-lts", "-iot", "-e-lts", "-e", ""}
-	case ed == "enterprises" || ed == "enterprisesn" || strings.Contains(ed, "lts"):
+	case "e-lts":
 		return []string{"-e-lts", "-e", ""}
-	case strings.HasPrefix(ed, "enterprise") || strings.HasPrefix(ed, "education"):
+	case "e":
 		return []string{"-e", ""}
 	default:
 		return []string{"-w", ""}
@@ -107,14 +127,14 @@ func matchWindowsClientCycle(cycles []EOLCycle, prefix, editionID string) *EOLCy
 }
 
 func newestSupportedWindowsClient(cycles []EOLCycle, editionID string, now time.Time) string {
-	ed := strings.ToLower(strings.TrimSpace(editionID))
+	track := windowsClientEditionTrack(editionID)
 	var match func(cycle string) bool
-	switch {
-	case strings.Contains(ed, "iot") && (strings.Contains(ed, "enterprises") || strings.Contains(ed, "lts")):
+	switch track {
+	case "iot-lts":
 		match = func(c string) bool { return strings.HasSuffix(c, "-iot-lts") }
-	case ed == "enterprises" || ed == "enterprisesn" || strings.Contains(ed, "lts"):
+	case "e-lts":
 		match = func(c string) bool { return strings.HasSuffix(c, "-e-lts") }
-	case strings.HasPrefix(ed, "enterprise") || strings.HasPrefix(ed, "education"):
+	case "e":
 		match = func(c string) bool { return strings.HasSuffix(c, "-e") && !strings.HasSuffix(c, "-e-lts") }
 	default:
 		match = func(c string) bool { return strings.HasSuffix(c, "-w") }
@@ -160,8 +180,10 @@ func checkWindowsClient(client *http.Client, app AppVersion, rel windowsClientRe
 	}
 
 	var eolNote, eolCycleID, eolTarget string
+	eolKnown := false
 	if cycles, err := fetchEOLCycles(client, "windows"); err == nil {
 		if matched := matchWindowsClientCycle(cycles, rel.EOLPrefix, windowsHost.EditionID); matched != nil {
+			eolKnown = true
 			if note := cycleEOLNote(matched, time.Now()); note != "" {
 				eolNote = note
 				eolCycleID = matched.Cycle
@@ -169,7 +191,7 @@ func checkWindowsClient(client *http.Client, app AppVersion, rel windowsClientRe
 			}
 		}
 	} else {
-		log.Debug().Err(err).Str("app", app.Name).Msg("Failed to fetch from endoflife.date")
+		log.Warn().Err(err).Str("app", app.Name).Msg("Failed to fetch Windows EOL cycles from endoflife.date")
 	}
 
 	if !VersionCheckConfig.CVE.Disabled {
@@ -190,18 +212,35 @@ func checkWindowsClient(client *http.Client, app AppVersion, rel windowsClientRe
 				}
 			}
 		case eolNote != "":
+			state.NotifiedBuild = ""
 			if state.NotifiedEOL != eolCycleID {
-				sendWindowsClientEOLAlarm(app.Name, current, eolTarget, eolNote, res, issueService)
+				sendWindowsClientEOLAlarm(app.Name, current, eolTarget, eolNote, windowsClientEOLCVEs(res.Items, current), issueService)
 				state.NotifiedEOL = eolCycleID
-				state.NotifiedBuild = ""
 			}
+		case !eolKnown && state.NotifiedEOL != "":
+			log.Warn().Str("app", app.Name).Str("build", current).Msg("Windows EOL status unknown; keeping existing EOL issue open and retrying next run")
+			return
 		default:
 			issues.CheckUp(issueService, fmt.Sprintf("%s için %s %s sürümünde güncellemeyle kapanan bilinen CVE kalmadı, kapatılıyor.", monocommon.Config.Identifier, app.Name, current))
 			state.NotifiedBuild = ""
+			if eolKnown {
+				state.NotifiedEOL = ""
+			}
 		}
-	} else if eolNote != "" && state.NotifiedEOL != eolCycleID {
-		sendWindowsClientEOLAlarm(app.Name, current, eolTarget, eolNote, CVEResult{}, issueService)
-		state.NotifiedEOL = eolCycleID
+	} else {
+		switch {
+		case eolNote != "":
+			if state.NotifiedEOL != eolCycleID {
+				sendWindowsClientEOLAlarm(app.Name, current, eolTarget, eolNote, CVEResult{}, issueService)
+				state.NotifiedEOL = eolCycleID
+			}
+		case eolKnown && state.NotifiedEOL != "":
+			issues.CheckUp(issueService, fmt.Sprintf("%s için %s %s desteklenen bir sürüme yükseltildi, kapatılıyor.", monocommon.Config.Identifier, app.Name, current))
+			state.NotifiedEOL = ""
+		case !eolKnown && state.NotifiedEOL != "":
+			log.Warn().Str("app", app.Name).Str("build", current).Msg("Windows EOL status unknown; keeping existing EOL issue open and retrying next run")
+			return
+		}
 	}
 
 	state.AppVersion = current
@@ -238,6 +277,19 @@ func windowsClientFixableCVEs(items []CVEItem, current string) ([]CVEItem, strin
 		}
 	}
 	return fixable, target
+}
+
+// windowsClientEOLCVEs keeps unfixed CVEs and same-branch entries so cross-branch NVD leaks do not appear in EOL issues.
+func windowsClientEOLCVEs(items []CVEItem, current string) CVEResult {
+	prefix := windowsBuildPrefix(current)
+	var filtered []CVEItem
+	for _, item := range items {
+		if item.FixedVersion != "" && prefix != "" && !strings.HasPrefix(item.FixedVersion, prefix) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return CVEResult{Items: filtered, Total: len(filtered)}
 }
 
 func sendWindowsClientUpdateAlarm(appName, current, target string, fixable []CVEItem, eolNote, eolTarget, issueService string) {
