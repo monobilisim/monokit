@@ -138,45 +138,15 @@ func collectHealthData(version string) *HealthData {
 	healthData.License = GetWindowsLicenseStatus()
 
 	// License Alarm Check
-	log.Debug().Int("expiration_limit", WinHealthConfig.License.Expiration_Limit).Int("remaining_days", healthData.License.RemainingDays).Msg("Checking License Alarm")
-
-	if healthData.License.RemainingDays != -1 && healthData.License.RemainingDays < WinHealthConfig.License.Expiration_Limit {
-		// Alarm (Webhook) - English
-		msg := fmt.Sprintf("Windows License expires soon (%s remaining)", healthData.License.Remaining)
-
-		// Issue (Redmine) - Turkish Localization
-		statusTR := healthData.License.Status
-		if statusTR == "Licensed" {
-			statusTR = "Lisanslı"
-		} else if statusTR == "Unlicensed" {
-			statusTR = "Lisanssız"
-		} else if strings.Contains(statusTR, "Grace") {
-			statusTR = "Deneme Sürümü (Grace)"
-		} else if statusTR == "Notification" {
-			statusTR = "Bildirim Modu"
-		}
-
-		remainingTR := strings.ReplaceAll(healthData.License.Remaining, "days", "gün")
-		remainingTR = strings.ReplaceAll(remainingTR, "hours", "saat")
-
-		issueTitle := fmt.Sprintf("%s Windows Lisansı %d gün içinde bitiyor", common.Config.Identifier, healthData.License.RemainingDays)
-
-		issueMsg := fmt.Sprintf("Windows Lisans süresi dolmak üzere.\nMinimum Limit: %d gün\nDurum: %s\nKalan Süre: %s",
-			WinHealthConfig.License.Expiration_Limit,
-			statusTR,
-			remainingTR)
-
-		common.AlarmCheckDown("license", msg, false, "", "")
-		issues.CheckDown("license", issueTitle, issueMsg, false, 0)
-	} else {
-		// Clear issue if valid
-		remainingTR := strings.ReplaceAll(healthData.License.Remaining, "days", "gün")
-		remainingTR = strings.ReplaceAll(remainingTR, "hours", "saat")
-		remainingTR = strings.ReplaceAll(remainingTR, "Permanent", "Kalıcı")
-
-		common.AlarmCheckUp("license", fmt.Sprintf("Windows License is valid (%s remaining)", healthData.License.Remaining), false)
-		issues.CheckUp("license", fmt.Sprintf("Windows Lisansı geçerli (%s)", remainingTR))
-	}
+	limit := licenseLimit()
+	log.Debug().Int("expiration_limit", limit).Bool("alert_unlicensed", WinHealthConfig.License.Alert_Unlicensed).Int("remaining_days", healthData.License.RemainingDays).Msg("Checking License Alarm")
+	licenseAlarms{
+		identifier:      common.Config.Identifier,
+		limit:           limit,
+		alertUnlicensed: WinHealthConfig.License.Alert_Unlicensed,
+		alarms:          commonAlarms{},
+		issues:          redmineIssues{},
+	}.evaluate(healthData.License)
 
 	// RDS licensing, on Remote Desktop Session Hosts and RD license servers
 	if runtime.GOOS == "windows" && rdsEnabled() {

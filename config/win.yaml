@@ -48,6 +48,8 @@ alarm:
 # licensing grace period and for CAL packs that expire.
 license:
   expiration_limit: 30
+  # Non-evaluation Notification/Unlicensed editions do not auto-shutdown; keep false unless you want alarms for them.
+  alert_unlicensed: false
   # Remote Desktop Services licensing. On a Remote Desktop Session Host it
   # alarms when the licensing mode or a usable license server is missing and
   # the 120-day grace period ends within expiration_limit days (and again when
