@@ -49,7 +49,8 @@ type WinHealth struct {
 	}
 
 	License struct {
-		Expiration_Limit int `json:"expiration_limit" mapstructure:"expiration_limit"`
+		Expiration_Limit int  `json:"expiration_limit" mapstructure:"expiration_limit"`
+		Alert_Unlicensed bool `json:"alert_unlicensed" mapstructure:"alert_unlicensed"`
 
 		// Rds checks Remote Desktop Services licensing on hosts with the RD
 		// Session Host or RD Licensing role. It is on unless enabled: false.

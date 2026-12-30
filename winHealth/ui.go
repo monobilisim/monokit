@@ -25,7 +25,9 @@ type HealthData struct {
 type LicenseInfo struct {
 	Status        string // e.g. "Licensed", "OOB grace"
 	Description   string // e.g. "Windows(R) Operating System, VOLUME_KMSCLIENT channel"
+	Channel       string `json:"Channel,omitempty"`
 	IsLicensed    bool
+	IsEvaluation  bool   `json:"IsEvaluation,omitzero"`
 	Remaining     string // e.g. "120 days" or "Permanent"
 	RemainingDays int    // -1 if permanent or unknown, otherwise days
 }
