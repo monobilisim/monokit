@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/monobilisim/monokit/common"
 	"github.com/monobilisim/monokit/common/healthdb"
 	"github.com/rs/zerolog/log"
 	v1 "k8s.io/api/core/v1"
@@ -155,6 +156,9 @@ func groupFailedPods(pods []v1.Pod, nodeConditions map[string][]string) []Failed
 			groups[key] = g
 		}
 		g.info.FailedPods++
+		if podAlarmsIgnored(pod) {
+			g.info.AlarmIgnored = true
+		}
 		reason, message := podFailureCause(pod)
 		g.causes[causeKey{reason, message}]++
 		if pod.Spec.NodeName != "" {
@@ -252,12 +256,17 @@ func (w FailedWorkloadInfo) alarmMessage() string {
 }
 
 // alarmFailedWorkloads raises one cluster-wide alarm per workload with Failed pods and
-// recovers the alarms of workloads whose Failed pods are all gone.
+// recovers the alarms of workloads whose Failed pods are all gone. Workloads excluded
+// from alarms only drop any state left from before, so no recovery follows either.
 func alarmFailedWorkloads(workloads []FailedWorkloadInfo) {
 	current := make(map[string]bool, len(workloads))
 	for _, w := range workloads {
 		key := failedWorkloadAlarmKey(w.Namespace, w.Kind, w.Name)
 		current[key] = true
+		if w.AlarmIgnored {
+			common.ClearAlarmState(key)
+			continue
+		}
 		clusterAlarmCheckDown(key, w.alarmMessage())
 	}
 
