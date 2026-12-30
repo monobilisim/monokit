@@ -73,6 +73,9 @@ type Config struct {
 		Enable_kube_vip      *bool    // nil = auto-detect, true/false = force
 		Taint                *bool    // nil = true (default), false = skip check
 		Check_namespaces     []string `mapstructure:"namespaces"`
+		// Excluded_namespaces lists namespaces whose pods raise no pod, container
+		// or failed workload alarms. Their health is still collected.
+		Excluded_namespaces []string
 
 		// Cluster_name labels cluster-wide alarms. Empty = derived from the
 		// identifier by dropping its last "-" segment (mono-ist2-rke2-m1 ->
@@ -289,6 +292,8 @@ type FailedWorkloadInfo struct {
 	FailedPods int                  `json:"failedPods"`
 	Causes     []FailureCause       `json:"causes"` // most common first
 	Nodes      []FailedWorkloadNode `json:"nodes"`  // most affected first
+	// AlarmIgnored is set when a pod of the workload is excluded from alarms.
+	AlarmIgnored bool `json:"alarmIgnored,omitempty"`
 }
 
 // FailureCause is a distinct pod status reason and message (as shown by

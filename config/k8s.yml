@@ -6,6 +6,11 @@ k8s:
     - 127.0.0.1
   ingress_floating_ips:
     - 127.0.0.1
+  # Pods in these namespaces raise no pod, container or failed workload alarms.
+  # A single workload can be excluded with the label monokit.policy/alarm-ignored: "true"
+  # on its pod template.
+  # excluded_namespaces:
+  #   - app-dev
   # New toggleable options
   # enable_cert_manager: true   # true=force enable, false=force disable, omit=auto-detect
   # enable_kube_vip: true       # true=force enable, false=force disable, omit=auto-detect

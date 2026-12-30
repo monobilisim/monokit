@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -660,6 +661,7 @@ func CollectPodHealth(nodes []NodeHealthInfo) ([]PodHealthInfo, []FailedWorkload
 			kind, name, _ := failedPodWorkload(&pod)
 			podInfo.Workload = kind + "/" + name
 		}
+		ignored := podAlarmsIgnored(&pod)
 
 		isPodProblemByPhase := false
 		podOverallHealthy := true // Assume healthy until a problem is found
@@ -722,6 +724,8 @@ func CollectPodHealth(nodes []NodeHealthInfo) ([]PodHealthInfo, []FailedWorkload
 			containerAlarmKey := fmt.Sprintf("%s-%s-%s_container_status", pod.Namespace, pod.Name, cs.Name)
 			if grouped {
 				// Summarized per workload.
+			} else if ignored {
+				common.ClearAlarmState(containerAlarmKey)
 			} else if !containerInfo.IsReady {
 				alarmMsg := fmt.Sprintf("Container '%s' in pod '%s/%s' is in state %s (Reason: %s, Message: %s)",
 					cs.Name, pod.Namespace, pod.Name, containerInfo.State, containerInfo.Reason, containerInfo.Message)
@@ -769,6 +773,8 @@ func CollectPodHealth(nodes []NodeHealthInfo) ([]PodHealthInfo, []FailedWorkload
 			initContainerAlarmKey := fmt.Sprintf("%s-%s-%s_init_container_status", pod.Namespace, pod.Name, ics.Name)
 			if grouped {
 				// Summarized per workload.
+			} else if ignored {
+				common.ClearAlarmState(initContainerAlarmKey)
 			} else if !initContainerInfo.IsReady {
 				alarmMsg := fmt.Sprintf("Init container '%s' in pod '%s/%s' is in state %s (Reason: %s, Message: %s)",
 					ics.Name, pod.Namespace, pod.Name, initContainerInfo.State, initContainerInfo.Reason, initContainerInfo.Message)
@@ -808,6 +814,8 @@ func CollectPodHealth(nodes []NodeHealthInfo) ([]PodHealthInfo, []FailedWorkload
 		podAlarmKey := fmt.Sprintf("%s-%s_pod_status", pod.Namespace, pod.Name)
 		if grouped {
 			// Summarized per workload.
+		} else if ignored {
+			common.ClearAlarmState(podAlarmKey)
 		} else if podInfo.IsProblem {
 			// More detailed message for problematic pods
 			var problemDetails []string
@@ -1900,6 +1908,18 @@ func isK8sAlarmEnabled() bool {
 		return *K8sHealthConfig.Alarm.Enabled
 	}
 	return common.Config.Alarm.Enabled
+}
+
+// alarmIgnoredLabel set to "true" on a pod, usually through the pod template of its
+// workload, turns off the alarms of that pod.
+const alarmIgnoredLabel = "monokit.policy/alarm-ignored"
+
+// podAlarmsIgnored reports whether a pod raises no pod, container or failed workload
+// alarms, because its namespace is in k8s.excluded_namespaces or it has the
+// alarmIgnoredLabel.
+func podAlarmsIgnored(pod *v1.Pod) bool {
+	return pod.Labels[alarmIgnoredLabel] == "true" ||
+		slices.Contains(K8sHealthConfig.K8s.Excluded_namespaces, pod.Namespace)
 }
 
 // alarmCheckUp sends a recovery alarm labelled with this host's identifier.

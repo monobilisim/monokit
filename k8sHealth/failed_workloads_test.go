@@ -305,3 +305,59 @@ func TestClusterAlarmsSilentOnNonReporter(t *testing.T) {
 		t.Errorf("non-reporter should drop its stale alarm state")
 	}
 }
+
+func TestPodAlarmsIgnored(t *testing.T) {
+	prev := K8sHealthConfig
+	t.Cleanup(func() { K8sHealthConfig = prev })
+	K8sHealthConfig.K8s.Excluded_namespaces = []string{"app-dev"}
+
+	tests := []struct {
+		name string
+		pod  v1.Pod
+		want bool
+	}{
+		{"excluded namespace", ownedPod("app-dev", "api-0", "StatefulSet", "api", nil), true},
+		{"label", ownedPod("app-prod", "api-0", "StatefulSet", "api", map[string]string{alarmIgnoredLabel: "true"}), true},
+		{"label not true", ownedPod("app-prod", "api-0", "StatefulSet", "api", map[string]string{alarmIgnoredLabel: "false"}), false},
+		{"other namespace", ownedPod("app-prod", "api-0", "StatefulSet", "api", nil), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := podAlarmsIgnored(&tt.pod); got != tt.want {
+				t.Errorf("podAlarmsIgnored() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAlarmFailedWorkloadsSkipsIgnored(t *testing.T) {
+	rec := setupClusterAlarmTest(t)
+	key := failedWorkloadAlarmKey("app-dev", "Job", "sync-29969775")
+	_ = healthdb.Delete("alarm", key)
+	clusterAlarms = ClusterAlarmInfo{ClusterName: "c", IsReporter: true}
+	K8sHealthConfig.K8s.Excluded_namespaces = []string{"app-dev"}
+
+	pod := ownedPod("app-dev", "sync-29969775-x7k2p", "Job", "sync-29969775", nil)
+	pod.Status = v1.PodStatus{Phase: v1.PodFailed}
+	workloads := groupFailedPods([]v1.Pod{pod}, nil)
+	if len(workloads) != 1 || !workloads[0].AlarmIgnored {
+		t.Fatalf("expected one ignored workload, got %+v", workloads)
+	}
+
+	// State left from before the namespace was excluded is dropped without a recovery.
+	ignored := workloads[0]
+	ignored.AlarmIgnored = false
+	alarmFailedWorkloads([]FailedWorkloadInfo{ignored})
+	if msgs := rec.take(); len(msgs) != 1 {
+		t.Fatalf("expected one down alarm before exclusion, got %q", msgs)
+	}
+
+	alarmFailedWorkloads(workloads)
+	alarmFailedWorkloads(nil)
+	if msgs := rec.take(); len(msgs) != 0 {
+		t.Fatalf("ignored workload must not alarm, got %q", msgs)
+	}
+	if _, _, _, found, _ := healthdb.GetJSON("alarm", key); found {
+		t.Errorf("alarm state of an ignored workload should be dropped")
+	}
+}
