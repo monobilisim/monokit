@@ -104,11 +104,12 @@ These core tools will be available in every monokit installation.
     - Tracks the Z-Push core version from `/opt/z-push/version` and alarms once per
       release when a newer one is published on GitHub (Z-Hub/Z-Push). The Zimbra
       backend release is not tracked; only the core.
-    - On Windows it tracks the Windows Server build (which also covers IIS and Remote
+    - On Windows it tracks the Windows Server and Windows 10/11 client builds (which also covers IIS and Remote
       Desktop, patched by cumulative updates), every SQL Server instance and every
       Oracle Database home. It alarms when later cumulative updates fix known CVEs of
-      the running Windows build, when a newer SQL Server GDR/CU build is out, and once
-      when an SQL Server or Oracle release is past its end of support.
+      the running Windows build, when a Windows 10/11 client branch is past its end of
+      support, when a newer SQL Server GDR/CU build is out, and once when an SQL Server
+      or Oracle release is past its end of support.
     - Config: `/etc/mono/global.yaml`
 
 ## Tools

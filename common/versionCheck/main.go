@@ -246,6 +246,7 @@ func VersionCheck(cmd *cobra.Command, args []string) {
 	// Windows Server (also covers IIS and Remote Desktop), SQL Server and
 	// Oracle Database; Windows only
 	WindowsServerCheck()
+	WindowsClientCheck()
 	SQLServerCheck()
 	OracleCheck()
 

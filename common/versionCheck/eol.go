@@ -283,6 +283,10 @@ func CheckLatestVersions(apps []AppVersion) {
 			checkWindowsServer(client, app, rel)
 			continue
 		}
+		if rel, ok := windowsClientReleaseByName(app.Name); ok {
+			checkWindowsClient(client, app, rel)
+			continue
+		}
 		checkLatestVersion(client, app)
 	}
 }
