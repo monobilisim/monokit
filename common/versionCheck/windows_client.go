@@ -203,44 +203,30 @@ func checkWindowsClient(client *http.Client, app AppVersion, rel windowsClientRe
 		fixable, target := windowsClientFixableCVEs(res.Items, current)
 
 		switch {
-		case len(fixable) > 0:
-			if target != state.NotifiedBuild {
-				sendWindowsClientUpdateAlarm(app.Name, current, target, fixable, eolNote, eolTarget, issueService)
-				state.NotifiedBuild = target
-				if eolNote != "" {
-					state.NotifiedEOL = eolCycleID
-				}
-			}
-		case eolNote != "":
-			state.NotifiedBuild = ""
-			if state.NotifiedEOL != eolCycleID {
-				sendWindowsClientEOLAlarm(app.Name, current, eolTarget, eolNote, windowsClientEOLCVEs(res.Items, current), issueService)
-				state.NotifiedEOL = eolCycleID
-			}
-		case !eolKnown && state.NotifiedEOL != "":
-			log.Warn().Str("app", app.Name).Str("build", current).Msg("Windows EOL status unknown; keeping existing EOL issue open and retrying next run")
-			return
-		default:
+		case len(fixable) == 0:
 			issues.CheckUp(issueService, fmt.Sprintf("%s için %s %s sürümünde güncellemeyle kapanan bilinen CVE kalmadı, kapatılıyor.", monocommon.Config.Identifier, app.Name, current))
 			state.NotifiedBuild = ""
-			if eolKnown {
-				state.NotifiedEOL = ""
+		case target != state.NotifiedBuild:
+			sendWindowsClientUpdateAlarm(app.Name, current, target, fixable, eolNote, eolTarget, issueService)
+			state.NotifiedBuild = target
+			if eolNote != "" {
+				state.NotifiedEOL = eolCycleID
 			}
 		}
 	} else {
-		switch {
-		case eolNote != "":
-			if state.NotifiedEOL != eolCycleID {
-				sendWindowsClientEOLAlarm(app.Name, current, eolTarget, eolNote, CVEResult{}, issueService)
-				state.NotifiedEOL = eolCycleID
-			}
-		case eolKnown && state.NotifiedEOL != "":
-			issues.CheckUp(issueService, fmt.Sprintf("%s için %s %s desteklenen bir sürüme yükseltildi, kapatılıyor.", monocommon.Config.Identifier, app.Name, current))
-			state.NotifiedEOL = ""
-		case !eolKnown && state.NotifiedEOL != "":
-			log.Warn().Str("app", app.Name).Str("build", current).Msg("Windows EOL status unknown; keeping existing EOL issue open and retrying next run")
-			return
+		issues.CheckUp(issueService, fmt.Sprintf("%s için %s %s CVE kontrolü kapalı, açık kayıt kapatılıyor.", monocommon.Config.Identifier, app.Name, current))
+		state.NotifiedBuild = ""
+	}
+
+	if eolNote != "" && state.NotifiedEOL != eolCycleID {
+		msg := fmt.Sprintf("[versionCheck - %s] [:warning:] End of life: %s %s: %s", monocommon.Config.Identifier, app.Name, current, eolNote)
+		if eolTarget != "" {
+			msg += fmt.Sprintf("; the newest supported release is %s", eolTarget)
 		}
+		monocommon.Alarm(msg, "", "", false)
+		state.NotifiedEOL = eolCycleID
+	} else if eolKnown && eolNote == "" {
+		state.NotifiedEOL = ""
 	}
 
 	state.AppVersion = current
@@ -277,19 +263,6 @@ func windowsClientFixableCVEs(items []CVEItem, current string) ([]CVEItem, strin
 		}
 	}
 	return fixable, target
-}
-
-// windowsClientEOLCVEs keeps unfixed CVEs and same-branch entries so cross-branch NVD leaks do not appear in EOL issues.
-func windowsClientEOLCVEs(items []CVEItem, current string) CVEResult {
-	prefix := windowsBuildPrefix(current)
-	var filtered []CVEItem
-	for _, item := range items {
-		if item.FixedVersion != "" && prefix != "" && !strings.HasPrefix(item.FixedVersion, prefix) {
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	return CVEResult{Items: filtered, Total: len(filtered)}
 }
 
 func sendWindowsClientUpdateAlarm(appName, current, target string, fixable []CVEItem, eolNote, eolTarget, issueService string) {
@@ -330,65 +303,5 @@ func sendWindowsClientUpdateAlarm(appName, current, target string, fixable []CVE
 	}
 
 	log.Info().Str("app", appName).Str("build", current).Str("target", target).Int("cves", len(fixable)).Msg("Windows client cumulative updates missing, sending alarm")
-	monocommon.Alarm(msg, "", "", false)
-}
-
-func sendWindowsClientEOLAlarm(appName, current, eolTarget, eolNote string, res CVEResult, issueService string) {
-	identifier := monocommon.Config.Identifier
-	roleNotes := windowsRoleNotes(res.Items)
-
-	msg := fmt.Sprintf("[versionCheck - %s] [:warning:] End of life: %s %s: %s", identifier, appName, current, eolNote)
-	if eolTarget != "" {
-		msg += fmt.Sprintf("; the newest supported release is %s", eolTarget)
-	}
-	if len(roleNotes) > 0 {
-		msg += "\nAffecting roles on this host: " + strings.Join(roleNotes, ", ")
-	}
-	if section := formatCVEAlarmSection(res, VersionCheckConfig.CVE.MaxItems); section != "" {
-		msg += "\n" + section
-	}
-
-	var subject, description string
-	if len(res.Items) > 0 {
-		targetLabel := cmp.Or(eolTarget, "desteklenen sürüm")
-		subject = formatCVERedmineSubject(identifier, appName, current, targetLabel, len(res.Items))
-		description = formatCVERedmineDescription(identifier, appName, current, targetLabel, res)
-		description += "\n\n**Destek Durumu:** " + eolNote
-		if eolTarget != "" {
-			description += "\n**Çözüm:** Bu dalın desteği sona erdiği için desteklenen güncel sürüme (" + eolTarget + ") yerinde yükseltme yapın."
-		} else {
-			description += "\n**Çözüm:** Bu dalın desteği sona erdiği için desteklenen güncel bir Windows sürümüne yükseltin."
-		}
-		if len(roleNotes) > 0 {
-			description += "\n**Bu sunucudaki rollerle ilgili:** " + strings.Join(roleNotes, ", ")
-		}
-	} else {
-		if eolTarget != "" {
-			subject = fmt.Sprintf("%s için %s desteği sona erdi (%s -> %s)", identifier, appName, current, eolTarget)
-		} else {
-			subject = fmt.Sprintf("%s için %s desteği sona erdi (%s)", identifier, appName, current)
-		}
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "**Sunucu:** %s\n", identifier)
-		fmt.Fprintf(&sb, "**Uygulama:** %s\n", appName)
-		fmt.Fprintf(&sb, "**Mevcut Sürüm:** %s\n", current)
-		if eolTarget != "" {
-			fmt.Fprintf(&sb, "**Hedef Sürüm:** %s\n", eolTarget)
-		}
-		fmt.Fprintf(&sb, "**Destek Durumu:** %s\n", eolNote)
-		if eolTarget != "" {
-			fmt.Fprintf(&sb, "\n**Çözüm:** Bu dalın desteği sona erdiği için desteklenen güncel sürüme (%s) yerinde yükseltme yapın.", eolTarget)
-		} else {
-			sb.WriteString("\n**Çözüm:** Bu dalın desteği sona erdiği için desteklenen güncel bir Windows sürümüne yükseltin.")
-		}
-		description = sb.String()
-	}
-
-	issues.CheckDown(issueService, subject, description, true, 0)
-	if id := issues.Show(issueService); id != "" {
-		msg += "\n\nRedmine Issue: " + monocommon.GetRedmineDisplayUrl() + "/issues/" + id
-	}
-
-	log.Info().Str("app", appName).Str("build", current).Str("eol_target", eolTarget).Int("cves", len(res.Items)).Msg("Windows client release is end of life, sending alarm")
 	monocommon.Alarm(msg, "", "", false)
 }

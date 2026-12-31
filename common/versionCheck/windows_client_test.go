@@ -105,14 +105,3 @@ func TestWindowsClientFixableCVEs_DropsCrossBranchFixes(t *testing.T) {
 		t.Fatalf("got %d fixable, target %q; want 2 and 10.0.22000.3260", len(fixable), target)
 	}
 }
-
-func TestWindowsClientEOLCVEs_DropsCrossBranchFixesKeepsUnfixed(t *testing.T) {
-	items := []CVEItem{
-		{ID: "CVE-2023-28252", FixedVersion: "10.0.22621.1555"},
-		{ID: "CVE-2021-40462"},
-	}
-	res := windowsClientEOLCVEs(items, "10.0.22000.3147")
-	if res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != "CVE-2021-40462" {
-		t.Fatalf("got total=%d items=%+v; want 1 unfixed CVE", res.Total, res.Items)
-	}
-}
