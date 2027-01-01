@@ -675,6 +675,10 @@ func Create(service string, subject string, message string) {
 		projectId = common.Config.Redmine.Project_id
 	}
 
+	if ip := common.OutboundIP(); ip != "" {
+		message += "\n\n**IP:** " + ip
+	}
+
 	body := RedmineIssue{Issue: Issue{ProjectId: projectId, TrackerId: trackerIdFor(service), Description: message, Subject: subject, PriorityId: priorityId}}
 
 	jsonBody, err := json.Marshal(body)
